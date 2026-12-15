@@ -1,0 +1,205 @@
+use std::{
+    error::Error,
+    fs::File,
+    io::{BufReader, Read},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use clap::{Args, Parser, Subcommand};
+use sparse_shards::SparseVector;
+
+#[derive(Parser)]
+#[command(
+    name = "sparse-shards",
+    about = "Shard-and-route index for approximate sparse vector search on object storage"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Offline check of shard routing: recall allowed by the best P shards (no index is built)
+    Shards(ShardsArgs),
+}
+
+fn read_u32(reader: &mut impl Read) -> Result<u32, String> {
+    let mut b = [0_u8; 4];
+    reader
+        .read_exact(&mut b)
+        .map_err(|e| format!("cannot read the file: {e}"))?;
+    Ok(u32::from_le_bytes(b))
+}
+
+/// Reads the Seismic binary format: a `u32` count, then for each vector a `u32`
+/// length, that many `u32` term ids, and that many `f32` values (little endian).
+/// The id of a vector is its position in the file.
+/// The file is streamed, and reading stops after `limit` vectors.
+fn read_seismic_bin(path: &Path, limit: Option<usize>) -> Result<Vec<SparseVector>, String> {
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let n = read_u32(&mut reader)? as usize;
+    let n = limit.map_or(n, |l| l.min(n));
+    let mut vectors = Vec::with_capacity(n);
+    // ids and values are stored one after the other, so one read gets both
+    let mut buf: Vec<u8> = Vec::new();
+    for _ in 0..n {
+        let len = read_u32(&mut reader)? as usize;
+        buf.resize(len * 8, 0);
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("cannot read the file: {e}"))?;
+        let indices: Vec<u32> = buf[..len * 4]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let values: Vec<f32> = buf[len * 4..]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        vectors.push(SparseVector::new(indices, values)?);
+    }
+    Ok(vectors)
+}
+
+#[derive(Args)]
+struct ShardsArgs {
+    /// Path to the documents file (Seismic binary format)
+    #[arg(long)]
+    documents: PathBuf,
+    /// Path to the queries file (Seismic binary format)
+    #[arg(long)]
+    queries: PathBuf,
+    /// Use only the first N documents
+    #[arg(long)]
+    n_documents: Option<usize>,
+    /// Use only the first N queries
+    #[arg(long)]
+    n_queries: Option<usize>,
+    /// Vocabulary size
+    #[arg(long)]
+    vocab_size: usize,
+    /// Numbers of shards to try, separated by commas
+    #[arg(long, value_delimiter = ',', default_value = "100")]
+    shard_count: Vec<usize>,
+    /// Numbers of shards each document goes to to try, separated by commas
+    #[arg(long, value_delimiter = ',', default_value = "1")]
+    replicas: Vec<usize>,
+    /// Numbers of terms kept in a shard summary to try, separated by commas
+    #[arg(long, value_delimiter = ',', default_value = "500")]
+    keep_m: Vec<usize>,
+    /// Size of the exact result set to find
+    #[arg(long, default_value_t = 10)]
+    top_k: usize,
+    /// Values of P (shards fetched per query), separated by commas
+    #[arg(long, value_delimiter = ',', default_value = "1,2,4,8,16,32")]
+    p_list: Vec<usize>,
+    /// Summary kinds to test, separated by commas: leaders, term-sum, best-term
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "leaders,term-sum,best-term"
+    )]
+    strategies: Vec<String>,
+    /// How to rescale term-sum and best-term summaries, separated by commas: none, averaging, norm.
+    /// Each strategy runs once for each adapter. `leaders` ignores it.
+    #[arg(long, value_delimiter = ',', default_value = "none")]
+    adapters: Vec<String>,
+    /// Seed of the random generators
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+}
+
+fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
+    use sparse_shards::shards::{Adapter, CentroidStrategy, route_recall, shard};
+    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+
+    let docs = read_seismic_bin(&args.documents, args.n_documents)?;
+    let queries = read_seismic_bin(&args.queries, args.n_queries)?;
+    eprintln!("read {} documents, {} queries", docs.len(), queries.len());
+    let k = args.top_k;
+
+    let t = Instant::now();
+    let truth: Vec<Vec<u32>> = queries
+        .par_iter()
+        .map(|q| {
+            let mut exact: Vec<(f32, u32)> = docs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (q.dot(d), i as u32))
+                .collect();
+            if exact.len() > k {
+                exact.select_nth_unstable_by(k - 1, |a, b| b.0.total_cmp(&a.0));
+                exact.truncate(k);
+            }
+            exact.into_iter().map(|e| e.1).collect()
+        })
+        .collect();
+    eprintln!("exact results computed in {:.1?}", t.elapsed());
+
+    // (label, strategy) for every run. `leaders` has no weights to rescale, so it runs once.
+    let mut runs: Vec<(String, CentroidStrategy)> = Vec::new();
+    for name in &args.strategies {
+        if name == "leaders" {
+            runs.push((name.clone(), CentroidStrategy::Leaders));
+            continue;
+        }
+        for &keep_m in &args.keep_m {
+            for adapter_name in &args.adapters {
+                let adapter = match adapter_name.as_str() {
+                    "none" => Adapter::None,
+                    "averaging" => Adapter::Averaging,
+                    "norm" => Adapter::Norm,
+                    other => return Err(format!("unknown adapter: {other}").into()),
+                };
+                let adapter = Some(adapter);
+                let strategy = match name.as_str() {
+                    "term-sum" => CentroidStrategy::TermSum {
+                        keep_m,
+                        vocab_size: args.vocab_size,
+                        adapter,
+                    },
+                    "best-term" => CentroidStrategy::BestTerm {
+                        keep_m,
+                        vocab_size: args.vocab_size,
+                        adapter,
+                    },
+                    other => return Err(format!("unknown strategy: {other}").into()),
+                };
+                runs.push((format!("{name} + {adapter_name}, m: {keep_m}"), strategy));
+            }
+        }
+    }
+
+    for &shard_count in &args.shard_count {
+        for &replicas in &args.replicas {
+            for (name, strategy) in &runs {
+                println!(
+                    "\n=== summary: {name}, shards: {shard_count}, replicas: {replicas} ==="
+                );
+                let t = Instant::now();
+                let (members, centroids) =
+                    shard(&docs, shard_count, replicas, strategy.clone(), args.seed)?;
+                eprintln!("sharded in {:.1?}", t.elapsed());
+                route_recall(
+                    &queries,
+                    &truth,
+                    &members,
+                    centroids,
+                    args.p_list.clone(),
+                    k,
+                    &docs,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    match Cli::parse().command {
+        Command::Shards(args) => run_shards(args),
+    }
+}

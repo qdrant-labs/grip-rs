@@ -25,6 +25,7 @@ pub mod disk;
 pub mod hashprune;
 pub mod healer;
 pub mod leaf;
+pub mod pages;
 pub mod partition;
 pub mod robustprune;
 mod search;
@@ -141,17 +142,38 @@ fn refine(
                 // (the beam search sorts and dedups the starts)
                 starts.retain(|&s| s != me);
 
-                let found = run_beam_search(
-                    &sketches[p],
-                    &mut scratch.visited,
-                    &mut starts,
-                    vectors_and_sketches,
-                    &mut scratch.dense,
-                    graph,
-                    params.refinement_ef.unwrap(),
-                    params.refinement_patience.unwrap(),
-                    &Tombstones::with_capacity(0),
-                )?;
+                let mut found = vec![];
+                #[cfg(not(feature = "partitioning"))]
+                {
+                    found = run_beam_search(
+                        &sketches[p],
+                        &mut scratch.visited,
+                        &mut starts,
+                        vectors_and_sketches,
+                        &mut scratch.dense,
+                        graph,
+                        params.refinement_ef.unwrap(),
+                        params.refinement_patience.unwrap(),
+                        &Tombstones::with_capacity(0),
+                    )?
+                }
+                #[cfg(feature = "partitioning")]
+                {
+                    let (f, _, _, _) = run_beam_search(
+                        &sketches[p],
+                        &mut scratch.visited,
+                        &mut starts,
+                        vectors_and_sketches,
+                        &mut scratch.dense,
+                        graph,
+                        params.refinement_ef.unwrap(),
+                        params.refinement_patience.unwrap(),
+                        &Tombstones::with_capacity(0),
+                        &[],
+                        1,
+                    )?;
+                    found = f;
+                }
 
                 let mut pool = found.iter().map(|v| v.1).collect::<Vec<u32>>();
                 pool.extend_from_slice(&neighbours);
@@ -220,6 +242,13 @@ pub fn build_index(vectors: &[SparseVector], params: BuildParams) -> IndexBuildO
             largest * largest * 4 / (1 << 20),
         )
     });
+
+    #[cfg(feature = "partitioning")]
+    {
+        let home_leaves: Vec<u32> = compute_home_leaves(&leaves, vectors.len());
+        phases.mark("home leaves");
+        save_home_leaves(home_leaves, "leaves.bin").map_err(|e| e.to_string())?;
+    }
 
     // these add up the time of all threads, so they can exceed the wall time
     let scoring_clock = CpuClock::default();
@@ -323,6 +352,20 @@ pub fn build_index(vectors: &[SparseVector], params: BuildParams) -> IndexBuildO
     Ok((graph, seeds, term_max, routing_sketches, scale))
 }
 
+#[cfg(feature = "partitioning")]
+pub fn compute_home_leaves(leaves: &[Vec<u32>], n: usize) -> Vec<u32> {
+    let mut home = vec![None; n];
+    for (i, leaf) in leaves.iter().enumerate() {
+        for p in leaf {
+            if home[*p as usize].is_none() {
+                home[*p as usize] = Some(u32::try_from(i).expect("Should convert to u32"));
+            }
+        }
+    }
+
+    home.iter().map(|n| n.unwrap()).collect::<Vec<u32>>()
+}
+
 pub fn save_vectors_and_sketches(
     vectors: Vec<SparseVector>,
     sketches: Vec<QuantizedSparseVector>,
@@ -349,6 +392,90 @@ pub fn save_vectors_and_sketches(
     )?;
     out.flush()?;
     phases.mark("write sketches");
+    Ok(())
+}
+
+#[cfg(feature = "partitioning")]
+pub fn save_home_leaves(home_leaves: Vec<u32>, dst: impl AsRef<Path>) -> io::Result<()> {
+    let mut buf = io::BufWriter::new(fs::File::create(dst)?);
+    for l in home_leaves {
+        buf.write_all(&l.to_le_bytes())?;
+    }
+
+    buf.flush()?;
+
+    Ok(())
+}
+
+#[cfg(feature = "partitioning")]
+pub fn load_home_leaves(src: impl AsRef<Path>) -> io::Result<Vec<u32>> {
+    let mut home_leaves: Vec<u32> = vec![];
+    let content = fs::read(src)?;
+    for b in content.chunks_exact(4) {
+        let l = u32::from_le_bytes(b.try_into().expect("Should convert to [u8; 4]"));
+        home_leaves.push(l);
+    }
+
+    Ok(home_leaves)
+}
+
+#[cfg(feature = "partitioning")]
+pub fn compute_pages(
+    src_leaves: impl AsRef<Path>,
+    src_idx: impl AsRef<Path>,
+    vocab_size: usize,
+    target: usize,
+    min_size: usize,
+    passes: usize,
+    seed: u64,
+) -> io::Result<()> {
+    let mut phases = Phases::new("compute_pages");
+    let mut page_of = load_home_leaves(src_leaves)?;
+    phases.mark("loaded leaves");
+    let idx_output = read_index(src_idx, vocab_size)?;
+    phases.mark("read index");
+    let mut sizes = pages::compute_page_sizes(&page_of);
+    phases.mark("computed sizes");
+    pages::describe_pages("start", &page_of, &sizes, min_size);
+    let (in_start, in_list) = pages::find_reverse_links(&idx_output.graph, page_of.len());
+    phases.mark("found reverse links");
+    pages::merge_pages(
+        &idx_output.graph,
+        &mut page_of,
+        &mut sizes,
+        target,
+        min_size,
+    );
+    phases.mark("merged pages");
+    pages::describe_pages("after merge", &page_of, &sizes, min_size);
+    pages::improve(
+        &idx_output.graph,
+        &in_start,
+        &in_list,
+        &mut page_of,
+        &mut sizes,
+        target,
+        passes,
+        seed,
+    );
+    phases.mark("improved");
+    pages::describe_pages("after improve", &page_of, &sizes, min_size);
+    // improve drains pages and never merges them back, so merge once more
+    pages::merge_pages(
+        &idx_output.graph,
+        &mut page_of,
+        &mut sizes,
+        target,
+        min_size,
+    );
+    phases.mark("merged pages again");
+    pages::describe_pages("after second merge", &page_of, &sizes, min_size);
+    println!(
+        "Cut ratio after second merge: {}",
+        pages::cut_ratio(&idx_output.graph, &page_of, page_of.len())
+    );
+    save_home_leaves(page_of, "leaves-improved.bin")?;
+
     Ok(())
 }
 

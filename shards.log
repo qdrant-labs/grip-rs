@@ -1,0 +1,217 @@
+
+=== summary: leaders, shards: 100, replicas: 1, m: 500 ===
+Shards: 100
+	size min/median/max: 226 / 897 / 3209
+	empty shards: 0
+	memberships per document: 1.00
+	documents with no term in common with any leader (hashed): 0 (0.000%)
+Fetching 1 shards
+Recall@10: 0.2894
+Total nodes per query: 1246.168
+Fetching 2 shards
+Recall@10: 0.398
+Total nodes per query: 2356.94
+Fetching 4 shards
+Recall@10: 0.502
+Total nodes per query: 4567.61
+Fetching 8 shards
+Recall@10: 0.5998
+Total nodes per query: 8952.066
+Fetching 16 shards
+Recall@10: 0.7036
+Total nodes per query: 17280.252
+Fetching 32 shards
+Recall@10: 0.8104
+Total nodes per query: 33169.95
+Fetching 50 shards
+Recall@10: 0.8766
+Total nodes per query: 47901.78
+Fetching 64 shards
+Recall@10: 0.9038
+Total nodes per query: 54318.242
+
+=== summary: term-sum + none, shards: 100, replicas: 1, m: 500 ===
+Shards: 100
+	size min/median/max: 226 / 897 / 3209
+	empty shards: 0
+	memberships per document: 1.00
+	documents with no term in common with any leader (hashed): 0 (0.000%)
+Fetching 1 shards
+Recall@10: 0.2574
+Total nodes per query: 1920.832
+Fetching 2 shards
+Recall@10: 0.3746
+Total nodes per query: 3381.664
+Fetching 4 shards
+Recall@10: 0.5088
+Total nodes per query: 6176.876
+Fetching 8 shards
+Recall@10: 0.6354
+Total nodes per query: 11390.688
+Fetching 16 shards
+Recall@10: 0.7628
+Total nodes per query: 20926.264
+Fetching 32 shards
+Recall@10: 0.8686
+Total nodes per query: 38695.656
+Fetching 50 shards
+Recall@10: 0.9278
+Total nodes per query: 56881.81
+Fetching 64 shards
+Recall@10: 0.9606
+Total nodes per query: 69577.24
+
+=== summary: term-sum + averaging, shards: 100, replicas: 1, m: 500 ===
+Shards: 100
+	size min/median/max: 226 / 897 / 3209
+	empty shards: 0
+	memberships per document: 1.00
+	documents with no term in common with any leader (hashed): 0 (0.000%)
+Fetching 1 shards
+Recall@10: 0.2818
+Total nodes per query: 1290.202
+Fetching 2 shards
+Recall@10: 0.3908
+Total nodes per query: 2382.298
+Fetching 4 shards
+Recall@10: 0.5176
+Total nodes per query: 4551.198
+Fetching 8 shards
+Recall@10: 0.6356
+Total nodes per query: 8691.886
+Fetching 16 shards
+Recall@10: 0.748
+Total nodes per query: 16328.248
+Fetching 32 shards
+Recall@10: 0.8534
+Total nodes per query: 31679.008
+Fetching 50 shards
+Recall@10: 0.9198
+Total nodes per query: 48992.023
+Fetching 64 shards
+Recall@10: 0.9502
+Total nodes per query: 62668.37
+
+=== summary: term-sum + norm, shards: 100, replicas: 1, m: 500 ===
+Shards: 100
+	size min/median/max: 226 / 897 / 3209
+	empty shards: 0
+	memberships per document: 1.00
+	documents with no term in common with any leader (hashed): 0 (0.000%)
+Fetching 1 shards
+Recall@10: 0.2756
+Total nodes per query: 1214.76
+Fetching 2 shards
+Recall@10: 0.3976
+Total nodes per query: 2301.936
+Fetching 4 shards
+Recall@10: 0.5212
+Total nodes per query: 4408.342
+Fetching 8 shards
+Recall@10: 0.6274
+Total nodes per query: 8474.216
+Fetching 16 shards
+Recall@10: 0.739
+Total nodes per query: 16202.048
+Fetching 32 shards
+Recall@10: 0.8476
+Total nodes per query: 31100.49
+Fetching 50 shards
+Recall@10: 0.9166
+Total nodes per query: 48248.266
+Fetching 64 shards
+Recall@10: 0.9494
+Total nodes per query: 62066.51
+
+=== summary: best-term + none, shards: 100, replicas: 1, m: 500 ===
+Shards: 100
+	size min/median/max: 226 / 897 / 3209
+	empty shards: 0
+	memberships per document: 1.00
+	documents with no term in common with any leader (hashed): 0 (0.000%)
+Fetching 1 shards
+Recall@10: 0.1252
+Total nodes per query: 973.326
+Fetching 2 shards
+Recall@10: 0.2124
+Total nodes per query: 1992.77
+Fetching 4 shards
+Recall@10: 0.315
+Total nodes per query: 3987.772
+Fetching 8 shards
+Recall@10: 0.4208
+Total nodes per query: 7944.722
+Fetching 16 shards
+Recall@10: 0.5442
+Total nodes per query: 15742.134
+Fetching 32 shards
+Recall@10: 0.6662
+Total nodes per query: 30802.584
+Fetching 50 shards
+Recall@10: 0.7588
+Total nodes per query: 45777.96
+Fetching 64 shards
+Recall@10: 0.7966
+Total nodes per query: 54237.223
+
+=== summary: best-term + averaging, shards: 100, replicas: 1, m: 500 ===
+Shards: 100
+	size min/median/max: 226 / 897 / 3209
+	empty shards: 0
+	memberships per document: 1.00
+	documents with no term in common with any leader (hashed): 0 (0.000%)
+Fetching 1 shards
+Recall@10: 0.1252
+Total nodes per query: 973.326
+Fetching 2 shards
+Recall@10: 0.2124
+Total nodes per query: 1992.77
+Fetching 4 shards
+Recall@10: 0.315
+Total nodes per query: 3987.772
+Fetching 8 shards
+Recall@10: 0.4208
+Total nodes per query: 7944.722
+Fetching 16 shards
+Recall@10: 0.5442
+Total nodes per query: 15742.134
+Fetching 32 shards
+Recall@10: 0.6662
+Total nodes per query: 30802.584
+Fetching 50 shards
+Recall@10: 0.7588
+Total nodes per query: 45777.96
+Fetching 64 shards
+Recall@10: 0.7966
+Total nodes per query: 54237.223
+
+=== summary: best-term + norm, shards: 100, replicas: 1, m: 500 ===
+Shards: 100
+	size min/median/max: 226 / 897 / 3209
+	empty shards: 0
+	memberships per document: 1.00
+	documents with no term in common with any leader (hashed): 0 (0.000%)
+Fetching 1 shards
+Recall@10: 0.1166
+Total nodes per query: 873.978
+Fetching 2 shards
+Recall@10: 0.1994
+Total nodes per query: 1776.95
+Fetching 4 shards
+Recall@10: 0.2996
+Total nodes per query: 3596.7
+Fetching 8 shards
+Recall@10: 0.4024
+Total nodes per query: 7421.582
+Fetching 16 shards
+Recall@10: 0.5344
+Total nodes per query: 15107.68
+Fetching 32 shards
+Recall@10: 0.6632
+Total nodes per query: 30271.176
+Fetching 50 shards
+Recall@10: 0.7562
+Total nodes per query: 45367.15
+Fetching 64 shards
+Recall@10: 0.7954
+Total nodes per query: 54018.64

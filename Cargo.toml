@@ -6,3 +6,5 @@ members = ["crates/*"]
 serde = { version = "1.0.229", features = ["derive"] }
 clap = { version = "4.6.7", features = ["derive"] }
 memmap2 = "0.9.12"
+rand = "0.10"
+rayon = "1.12.0"

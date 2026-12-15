@@ -1499,6 +1499,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparse-shards"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "grip-rs",
+ "rand 0.10.3",
+ "rayon",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
