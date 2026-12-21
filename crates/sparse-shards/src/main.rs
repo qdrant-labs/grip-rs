@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use sparse_shards::SparseVector;
+use sparse_shards::{SparseVector, shards::ShardOrdering};
 
 #[derive(Parser)]
 #[command(
@@ -110,11 +110,22 @@ struct ShardsArgs {
     /// Seed of the random generators
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// Folder where the document-to-shard assignment is saved and reused. A file is only reused if
+    /// the documents file name, number of documents, shard count, replicas and seed all match.
+    /// Delete the file to force a rebuild. Without this option nothing is saved.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    /// Ordering strategy for the shards (either 'random' or 'greedy_similarity')
+    #[arg(long, default_value_t = ShardOrdering::Random)]
+    ordering: ShardOrdering,
 }
 
 fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
-    use sparse_shards::shards::{Adapter, CentroidStrategy, route_recall, shard};
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+    use sparse_shards::cache::{AssignmentKey, load_assignment, save_assignment};
+    use sparse_shards::shards::{
+        Adapter, CentroidStrategy, assign_shards, build_centroids, describe_shards, route_recall,
+    };
 
     let docs = read_seismic_bin(&args.documents, args.n_documents)?;
     let queries = read_seismic_bin(&args.queries, args.n_queries)?;
@@ -175,14 +186,67 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
 
     for &shard_count in &args.shard_count {
         for &replicas in &args.replicas {
+            // The assignment does not depend on the summary strategy: do it once.
+            println!("\n=== assigning documents: shards: {shard_count}, replicas: {replicas} ===");
+            let t = Instant::now();
+            let key = AssignmentKey {
+                n_docs: docs.len() as u64,
+                count: shard_count as u64,
+                replicas: replicas as u64,
+                seed: args.seed,
+            };
+            let cache_path = args.cache_dir.as_ref().map(|dir| {
+                let stem = args
+                    .documents
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "documents".to_string());
+                dir.join(format!(
+                    "{stem}-n{}-s{shard_count}-r{replicas}-seed{}.assign",
+                    docs.len(),
+                    args.seed
+                ))
+            });
+            let cached = match &cache_path {
+                Some(p) => load_assignment(p, key)?,
+                None => None,
+            };
+            let (members, leader_points) = match cached {
+                Some(a) => {
+                    describe_shards(&a.members, docs.len(), a.fallback);
+                    eprintln!("assignment loaded from {}", cache_path.unwrap().display());
+                    (a.members, a.leader_points)
+                }
+                None => {
+                    let (members, leader_points, fallback) = assign_shards(
+                        &docs,
+                        shard_count,
+                        replicas,
+                        args.seed,
+                        args.vocab_size,
+                    )?;
+                    if let Some(p) = &cache_path {
+                        save_assignment(p, key, &members, &leader_points, fallback)?;
+                        eprintln!("assignment saved to {}", p.display());
+                    }
+                    (members, leader_points)
+                }
+            };
+            eprintln!("assignment ready in {:.1?}", t.elapsed());
             for (name, strategy) in &runs {
                 println!(
-                    "\n=== summary: {name}, shards: {shard_count}, replicas: {replicas} ==="
+                    "\n=== summary: {name}, shards: {shard_count}, replicas: {replicas}, ordering {} ===",
+                    args.ordering
                 );
                 let t = Instant::now();
-                let (members, centroids) =
-                    shard(&docs, shard_count, replicas, strategy.clone(), args.seed)?;
-                eprintln!("sharded in {:.1?}", t.elapsed());
+                let centroids = build_centroids(
+                    strategy.clone(),
+                    shard_count,
+                    &leader_points,
+                    &docs,
+                    &members,
+                );
+                eprintln!("summaries built in {:.1?}", t.elapsed());
                 route_recall(
                     &queries,
                     &truth,
@@ -191,6 +255,9 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
                     args.p_list.clone(),
                     k,
                     &docs,
+                    Some(args.seed),
+                    args.ordering,
+                    args.vocab_size,
                 );
             }
         }

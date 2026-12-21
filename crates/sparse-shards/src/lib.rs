@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod shards;
 pub mod util;
 
