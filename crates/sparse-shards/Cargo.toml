@@ -10,6 +10,7 @@ grip-rs = { path = "../grip-rs", version = "0.1", default-features = false }
 clap = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
+ordered-float = "5.5.1"
 
 [[bin]]
 name = "sparse-shards"

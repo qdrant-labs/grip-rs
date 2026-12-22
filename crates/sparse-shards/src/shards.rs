@@ -1,5 +1,6 @@
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
     fmt::Display,
     str::FromStr,
     sync::{
@@ -8,6 +9,7 @@ use std::{
     },
 };
 
+use ordered_float::OrderedFloat;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
@@ -242,6 +244,56 @@ pub fn choose_scores(scores: &[(u32, f32)], alpha: f32, p_min: usize, p_max: usi
     }
 
     chosen
+}
+
+fn maybe_update_min_heap(
+    min_heap: &mut BinaryHeap<(Reverse<OrderedFloat<f32>>, u32, usize)>,
+    new_doc: (f32, u32, usize),
+    max_size: usize,
+) {
+    if min_heap.len() < max_size {
+        min_heap.push((Reverse(OrderedFloat(new_doc.0)), new_doc.1, new_doc.2));
+    } else if min_heap.peek().unwrap().0.0.0 < new_doc.0 {
+        min_heap.pop();
+        min_heap.push((Reverse(OrderedFloat(new_doc.0)), new_doc.1, new_doc.2));
+    }
+}
+
+pub fn choose_rounds(
+    query: &SparseVector,
+    order: &[u32],
+    members: &[Vec<u32>],
+    vectors: &[SparseVector],
+    round_size: usize,
+    max_rounds: usize,
+    t: usize,
+    top_k: usize,
+) -> Vec<Vec<u32>> {
+    let mut rounds: Vec<Vec<u32>> = vec![];
+    let mut best: BinaryHeap<(Reverse<OrderedFloat<f32>>, u32, usize)> = BinaryHeap::new();
+    for r in 0..max_rounds {
+        let start = r * round_size;
+        let end = (r + 1) * round_size;
+        if start >= order.len() {
+            break;
+        }
+        let new = &order[start..end.min(order.len())];
+        if new.len() == 0 {
+            break;
+        }
+        for shard in new.iter() {
+            for doc in members[*shard as usize].iter() {
+                let score = (&vectors[*doc as usize]).dot(query);
+                maybe_update_min_heap(&mut best, (score, *doc, r), top_k);
+            }
+        }
+        rounds.push(new.to_vec());
+        let newest = best.iter().filter(|b| b.2 == r).count();
+        if newest < t {
+            break;
+        }
+    }
+    rounds
 }
 
 pub fn score_shards(
@@ -513,10 +565,18 @@ pub struct ScoreSmartParams {
     pub p_max: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SmartRoundParams {
+    pub t: usize,
+    pub round_size: usize,
+    pub max_rounds: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum ShardSelectionStrategy {
     Plain { p_list: Vec<usize> },
     ScoreSmart { params_list: Vec<ScoreSmartParams> },
+    SmartRounds { params_list: Vec<SmartRoundParams> },
 }
 
 impl ShardSelectionStrategy {
@@ -553,6 +613,67 @@ impl ShardSelectionStrategy {
 
         Ok(Self::ScoreSmart { params_list })
     }
+
+    pub fn from_smart_rounds_params_strings(
+        smart_rounds_params: Vec<String>,
+    ) -> Result<Self, String> {
+        let mut params_list: Vec<SmartRoundParams> = Vec::with_capacity(smart_rounds_params.len());
+        for i in smart_rounds_params {
+            let parts = i.split("|").collect::<Vec<&str>>();
+            if parts.len() != 3 {
+                return Err(format!(
+                    "Each element of the list should contain exactly three `|`-delimited params, for {i} got {}",
+                    parts.len()
+                ));
+            }
+            let t: usize = parts[0]
+                .parse()
+                .map_err(|_| format!("Unable to parse {} into usize", parts[0]))?;
+            let round_size: usize = parts[1]
+                .parse()
+                .map_err(|_| format!("Unable to parse {} into usize", parts[1]))?;
+            let max_rounds: usize = parts[2]
+                .parse()
+                .map_err(|_| format!("Unable to parse {} into usize", parts[2]))?;
+            let params = SmartRoundParams {
+                t,
+                round_size,
+                max_rounds,
+            };
+            params_list.push(params);
+        }
+
+        Ok(Self::SmartRounds { params_list })
+    }
+}
+
+/// Decides where each shard goes in the shard file. Returns the shard order, the byte offset of
+/// each shard (indexed by shard id) and the total size of the file.
+pub fn compute_layout(
+    shard_ordering: ShardOrdering,
+    centroids: Arc<dyn Centroids>,
+    members: &[Vec<u32>],
+    shard_bytes: &[usize],
+    seed: Option<u64>,
+) -> Result<(Vec<u32>, Vec<usize>, usize), String> {
+    let order: Vec<u32> = match shard_ordering {
+        ShardOrdering::Random => (0..members.len()).map(|u| u as u32).collect(),
+        ShardOrdering::TopTerm => order_by_top_term(centroids),
+        ShardOrdering::RecursiveSplit { k, min_size } => {
+            let seed = seed
+                .ok_or("Seed cannot be None if 'recursive_split' is selected for shard ordering")?;
+            let shard_ids: Vec<u32> = (0..members.len() as u32).collect();
+            order_recursive(centroids, shard_ids, k, min_size, seed, 0)
+        }
+        ShardOrdering::GreedySimilarity => {
+            let seed = seed.ok_or(
+                "Seed cannot be None if 'greedy_similarity' is selected for shard ordering",
+            )?;
+            order_shards(centroids, seed)
+        }
+    };
+    let (positions, full_size) = lay_shards(&order, shard_bytes);
+    Ok((order, positions, full_size))
 }
 
 pub fn route_recall(
@@ -574,42 +695,17 @@ pub fn route_recall(
         }
     }
     let shard_bytes = compute_shard_bytes(centroids.clone(), members, vectors);
-    let (positions, full_size) = match shard_ordering {
-        ShardOrdering::Random => {
-            let positions = lay_shards(
-                &(0..members.len()).map(|u| u as u32).collect::<Vec<u32>>(),
-                &shard_bytes,
-            );
-            positions
-        }
-        ShardOrdering::TopTerm => {
-            let order = order_by_top_term(centroids.clone());
-            let positions = lay_shards(&order, &shard_bytes);
-            positions
-        }
-        ShardOrdering::RecursiveSplit { k, min_size } => {
-            if seed.is_none() {
-                eprintln!(
-                    "Seed cannot be None if 'greedy_similarity' strategy is selected for shard ordering"
-                );
-                return;
-            }
-            let shard_ids: Vec<u32> = members.iter().enumerate().map(|(i, _)| i as u32).collect();
-            let order =
-                order_recursive(centroids.clone(), shard_ids, k, min_size, seed.unwrap(), 0);
-            let positions = lay_shards(&order, &shard_bytes);
-            positions
-        }
-        ShardOrdering::GreedySimilarity => {
-            if seed.is_none() {
-                eprintln!(
-                    "Seed cannot be None if 'greedy_similarity' strategy is selected for shard ordering"
-                );
-                return;
-            }
-            let order = order_shards(centroids.clone(), seed.unwrap());
-            let positions = lay_shards(&order, &shard_bytes);
-            positions
+    let (_, positions, full_size) = match compute_layout(
+        shard_ordering,
+        centroids.clone(),
+        members,
+        &shard_bytes,
+        seed,
+    ) {
+        Ok(layout) => layout,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
         }
     };
     println!("Full expected size for shards: {full_size}");
@@ -655,7 +751,11 @@ pub fn route_recall(
                         blocks[p_i] = touched.len();
                         requests[p_i] = count_requests(&mut touched);
                     }
-                    (found, nodes, blocks, requests)
+                    let waves = requests
+                        .iter()
+                        .map(|r| r.div_ceil(MAX_IN_FLIGHT))
+                        .collect::<Vec<usize>>();
+                    (found, nodes, blocks, requests, waves)
                 }
                 ShardSelectionStrategy::ScoreSmart { params_list } => {
                     let p_max = params_list
@@ -685,11 +785,62 @@ pub fn route_recall(
                         blocks[p_i] = touched.len();
                         requests[p_i] = count_requests(&mut touched);
                     }
-                    (found, nodes, blocks, requests)
+                    let waves = requests
+                        .iter()
+                        .map(|r| r.div_ceil(MAX_IN_FLIGHT))
+                        .collect::<Vec<usize>>();
+                    (found, nodes, blocks, requests, waves)
+                }
+                ShardSelectionStrategy::SmartRounds { params_list } => {
+                    let p_max = params_list
+                        .iter()
+                        .map(|p| p.round_size * p.max_rounds)
+                        .collect::<Vec<usize>>()
+                        .iter()
+                        .copied()
+                        .fold(usize::MIN, usize::max);
+                    let order = score_shards(q, &idx, touched, scores, p_max);
+                    let mut found: Vec<usize> = vec![0; params_list.len()];
+                    let mut nodes: Vec<usize> = vec![0; params_list.len()];
+                    let mut blocks: Vec<usize> = vec![0; params_list.len()];
+                    let mut requests: Vec<usize> = vec![0; params_list.len()];
+                    let mut waves: Vec<usize> = vec![0; params_list.len()];
+                    for (p_i, p) in params_list.iter().enumerate() {
+                        let rounds = choose_rounds(
+                            q,
+                            &order.iter().map(|o| o.0).collect::<Vec<u32>>(),
+                            members,
+                            vectors,
+                            p.round_size,
+                            p.max_rounds,
+                            p.t,
+                            top_k,
+                        );
+                        let fetched: Vec<u32> = rounds.iter().flatten().copied().collect();
+                        for d in truth[qid].iter().take(top_k) {
+                            let d_shards = &shards_of[*d as usize];
+                            if fetched.iter().any(|f| d_shards.contains(&(*f as usize))) {
+                                found[p_i] += 1;
+                            }
+                        }
+                        for s in &fetched {
+                            nodes[p_i] += members[*s as usize].len();
+                        }
+                        // A round starts only after the previous one returned: count each round
+                        // on its own. Reads of two rounds cannot be merged.
+                        for round in &rounds {
+                            let mut touched = touched_blocks(round, &positions, &shard_bytes);
+                            blocks[p_i] += touched.len();
+                            let round_requests = count_requests(&mut touched);
+                            requests[p_i] += round_requests;
+                            waves[p_i] += round_requests.div_ceil(MAX_IN_FLIGHT);
+                        }
+                    }
+                    (found, nodes, blocks, requests, waves)
                 }
             },
         )
-        .collect::<Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)>>();
+        .collect::<Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)>>();
     match selection_strategy {
         ShardSelectionStrategy::Plain { p_list } => {
             for (pi, p) in p_list.iter().enumerate() {
@@ -705,7 +856,7 @@ pub fn route_recall(
                     total_nodes += r.1[pi];
                     total_blocks += r.2[pi];
                     total_requests += r.3[pi];
-                    let waves = r.3[pi].div_ceil(MAX_IN_FLIGHT);
+                    let waves = r.4[pi];
                     total_waves += waves;
                     if waves > 0 {
                         wave_counts[(waves - 1).min(2)] += 1;
@@ -741,7 +892,7 @@ pub fn route_recall(
                     total_nodes += r.1[pi];
                     total_blocks += r.2[pi];
                     total_requests += r.3[pi];
-                    let waves = r.3[pi].div_ceil(MAX_IN_FLIGHT);
+                    let waves = r.4[pi];
                     total_waves += waves;
                     if waves > 0 {
                         wave_counts[(waves - 1).min(2)] += 1;
@@ -753,6 +904,44 @@ pub fn route_recall(
                     p.alpha,
                     p.p_min,
                     p.p_max,
+                    top_k,
+                    total_found as f32 / (queries.len() * top_k) as f32,
+                    total_nodes as f32 / queries.len() as f32,
+                    total_blocks as f32 / queries.len() as f32,
+                    total_requests as f32 / queries.len() as f32,
+                    total_waves as f32 / queries.len() as f32,
+                    share(wave_counts[0]),
+                    share(wave_counts[1]),
+                    share(wave_counts[2]),
+                );
+            }
+        }
+        ShardSelectionStrategy::SmartRounds { params_list } => {
+            for (pi, p) in params_list.iter().enumerate() {
+                let mut total_found = 0;
+                let mut total_nodes = 0;
+                let mut total_blocks = 0;
+                let mut total_requests = 0;
+                let mut total_waves = 0;
+                // Queries that need exactly 1 wave, exactly 2 waves, 3 or more waves.
+                let mut wave_counts = [0usize; 3];
+                for r in &results {
+                    total_found += r.0[pi];
+                    total_nodes += r.1[pi];
+                    total_blocks += r.2[pi];
+                    total_requests += r.3[pi];
+                    let waves = r.4[pi];
+                    total_waves += waves;
+                    if waves > 0 {
+                        wave_counts[(waves - 1).min(2)] += 1;
+                    }
+                }
+                let share = |c: usize| 100.0 * c as f32 / queries.len() as f32;
+                println!(
+                    "Using rounds as a heuristic with t {} (round_size={}, max_rounds={})\nRecall@{}: {}\nTotal nodes per query: {}\nTotal blocks per query: {}\nTotal requests per query: {}\nWaves per query: {:.2} (1 wave: {:.1}%, 2 waves: {:.1}%, 3+ waves: {:.1}%)",
+                    p.t,
+                    p.round_size,
+                    p.max_rounds,
                     top_k,
                     total_found as f32 / (queries.len() * top_k) as f32,
                     total_nodes as f32 / queries.len() as f32,

@@ -39,6 +39,14 @@ pub struct AssignmentKey {
     pub prune_n: u64,
 }
 
+/// The file name of the cached assignment of a document set (`stem` names the document file).
+pub fn assignment_file_name(stem: &str, key: AssignmentKey) -> String {
+    format!(
+        "{stem}-n{}-s{}-r{}-p{}-seed{}.assign",
+        key.n_docs, key.count, key.replicas, key.prune_n, key.seed
+    )
+}
+
 pub struct Assignment {
     pub members: Vec<Vec<u32>>,
     pub leader_points: Vec<u32>,
