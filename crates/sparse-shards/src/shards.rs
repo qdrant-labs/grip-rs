@@ -13,10 +13,15 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIter
 
 use crate::{
     SparseVector,
-    util::{InvertedIndex, build_inverted_index, compute_hash, pop_random, random_sample},
+    util::{
+        DynIndexable, InvertedIndex, build_inverted_index, compute_hash, pop_random, prune_vector,
+        random_sample,
+    },
 };
 
 pub const MAX_BLOCKS_PER_REQUEST: usize = 64;
+/// Reads that can be in flight at once. Reads beyond this wait for the next wave.
+pub const MAX_IN_FLIGHT: usize = 256;
 
 /// Assigns the documents to shards and builds the summaries in one call.
 pub fn shard(
@@ -26,9 +31,16 @@ pub fn shard(
     centroid_strategy: CentroidStrategy,
     seed: u64,
     vocab_size: usize,
+    prune_n: Option<usize>,
 ) -> Result<(Vec<Vec<u32>>, Arc<dyn Centroids>), String> {
-    let (members, leader_points, _fallback) =
-        assign_shards(vectors, count, replication_factor, seed, vocab_size)?;
+    let (members, leader_points, _fallback) = assign_shards(
+        vectors,
+        count,
+        replication_factor,
+        seed,
+        vocab_size,
+        prune_n,
+    )?;
     let c = build_centroids(centroid_strategy, count, &leader_points, vectors, &members);
     Ok((members, c))
 }
@@ -44,6 +56,7 @@ pub fn assign_shards(
     replication_factor: usize,
     seed: u64,
     vocab_size: usize,
+    prune_n: Option<usize>,
 ) -> Result<(Vec<Vec<u32>>, Vec<u32>, usize), String> {
     if replication_factor < 1 {
         return Err("replication_factor has to be 1 or more".to_string());
@@ -60,16 +73,39 @@ pub fn assign_shards(
         .map(|i| &vectors[*i as usize])
         .collect::<Vec<&SparseVector>>();
     let leader_ids = (0..count).map(|i| i as u32).collect::<Vec<u32>>();
-    let leader_index = build_inverted_index(&leaders, &leader_ids, vocab_size);
+    let leader_index = if prune_n.is_none() {
+        let leader_index = build_inverted_index(&leaders, &leader_ids, vocab_size);
+        leader_index
+    } else {
+        let n_dims = prune_n.unwrap();
+        let pruned_leaders = leaders
+            .par_iter()
+            .map_init(
+                || Vec::new(),
+                |scratch, leader| {
+                    let pruned = prune_vector(&leader.indices, &leader.values, n_dims, scratch);
+                    pruned.to_vec()
+                },
+            )
+            .collect::<Vec<Vec<(u32, f32)>>>();
+        let leader_index = build_inverted_index(&pruned_leaders, &leader_ids, vocab_size);
+        leader_index
+    };
     let mut members = vec![vec![]; count];
     let fallback = AtomicUsize::new(0);
     let target_leaders = points
         .par_iter()
         .map_init(
-            || (vec![0.0; count], vec![]),
-            |(score_pool, scored), p| {
-                let v = &vectors[*p as usize];
-                for (term, w) in v.indices.iter().zip(v.values.iter()) {
+            || (vec![0.0; count], vec![], vec![]),
+            |(score_pool, scored, prune_scratch), p| {
+                let svec = &vectors[*p as usize];
+                let v: Box<dyn DynIndexable + '_> = if let Some(n_dims) = prune_n {
+                    let pruned = prune_vector(&svec.indices, &svec.values, n_dims, prune_scratch);
+                    Box::new(pruned)
+                } else {
+                    Box::new(svec)
+                };
+                for (term, w) in v.dyn_pairs() {
                     let (idxs, weights) = leader_index.get(term);
                     for (leader, leader_w) in idxs.iter().zip(weights.iter()) {
                         if score_pool[*leader as usize] == 0.0 {
@@ -190,60 +226,54 @@ pub fn describe_shards(members: &[Vec<u32>], n_docs: usize, fallback: usize) {
     );
 }
 
+pub fn choose_scores(scores: &[(u32, f32)], alpha: f32, p_min: usize, p_max: usize) -> Vec<u32> {
+    let mut chosen = vec![];
+    if scores.len() == 0 {
+        return chosen;
+    }
+    let max_it = scores.len().min(p_max);
+    let best = scores.first().unwrap().1;
+    for i in 0..max_it {
+        let (shard, s) = scores[i];
+        if chosen.len() >= p_min && s < alpha * best {
+            break;
+        }
+        chosen.push(shard);
+    }
+
+    chosen
+}
+
 pub fn score_shards(
     query: &SparseVector,
     shard_centroids: &InvertedIndex,
-    count: usize,
+    touched: &mut Vec<u32>,
+    scores: &mut Vec<f32>,
+    p_max: usize,
 ) -> Vec<(u32, f32)> {
-    let mut scores = vec![0.0; count];
+    touched.clear();
     for (qt, qw) in query.indices.iter().zip(query.values.iter()) {
         let (idxs, weights) = shard_centroids.get(qt);
         for (leader, w) in idxs.iter().zip(weights.iter()) {
+            if scores[*leader as usize] == 0.0 {
+                touched.push(*leader);
+            }
             scores[*leader as usize] += *w * *qw;
         }
     }
-    let mut mapped = scores
+    let mut mapped = touched
         .iter()
-        .enumerate()
-        .map(|(i, s)| (i as u32, *s))
+        .map(|i| (*i, scores[*i as usize]))
         .collect::<Vec<(u32, f32)>>();
+    for t in touched {
+        scores[*t as usize] = 0.0;
+    }
+    if mapped.len() > p_max {
+        mapped.select_nth_unstable_by(p_max, |a, b| b.1.total_cmp(&a.1));
+        mapped.truncate(p_max);
+    }
     mapped.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     mapped
-}
-
-pub fn build_inverted_index_owned(
-    vectors: &[SparseVector],
-    points: &[u32],
-    vocab_size: usize,
-) -> InvertedIndex {
-    let mut counts = vec![0; vocab_size];
-    for p in points.iter() {
-        let v = &vectors[*p as usize];
-        for idx in v.indices.iter() {
-            counts[*idx as usize] += 1;
-        }
-    }
-    let mut offsets: Vec<usize> = vec![0; vocab_size + 1];
-    for t in 0..vocab_size {
-        offsets[t + 1] = offsets[t] + counts[t];
-    }
-    let mut next = offsets.iter().copied().collect::<Vec<usize>>();
-    let mut idxs: Vec<u32> = vec![0; offsets[vocab_size]];
-    let mut weights: Vec<f32> = vec![0.0; offsets[vocab_size]];
-    for p in points.iter() {
-        let v = &vectors[*p as usize];
-        for (term, w) in v.indices.iter().zip(v.values.iter()) {
-            idxs[next[*term as usize]] = *p;
-            weights[next[*term as usize]] = *w;
-            next[*term as usize] += 1;
-        }
-    }
-
-    InvertedIndex {
-        offsets,
-        idxs,
-        weights,
-    }
 }
 
 pub trait Centroids {
@@ -476,12 +506,61 @@ impl Default for ShardOrdering {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ScoreSmartParams {
+    pub alpha: f32,
+    pub p_min: usize,
+    pub p_max: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum ShardSelectionStrategy {
+    Plain { p_list: Vec<usize> },
+    ScoreSmart { params_list: Vec<ScoreSmartParams> },
+}
+
+impl ShardSelectionStrategy {
+    pub fn from_p_list(p_list: Vec<usize>) -> Self {
+        Self::Plain { p_list }
+    }
+
+    pub fn from_score_smart_params_string(score_smart_params: Vec<String>) -> Result<Self, String> {
+        let mut params_list: Vec<ScoreSmartParams> = Vec::with_capacity(score_smart_params.len());
+        for i in score_smart_params {
+            let parts = i.split("|").collect::<Vec<&str>>();
+            if parts.len() != 3 {
+                return Err(format!(
+                    "Each element of the list should contain exactly three `|`-delimited params, for {i} got {}",
+                    parts.len()
+                ));
+            }
+            let alpha: f32 = parts[0]
+                .parse()
+                .map_err(|_| format!("Unable to parse {} into f32", parts[0]))?;
+            let p_min: usize = parts[1]
+                .parse()
+                .map_err(|_| format!("Unable to parse {} into usize", parts[1]))?;
+            let p_max: usize = parts[2]
+                .parse()
+                .map_err(|_| format!("Unable to parse {} into usize", parts[2]))?;
+            let params = ScoreSmartParams {
+                alpha,
+                p_max,
+                p_min,
+            };
+            params_list.push(params);
+        }
+
+        Ok(Self::ScoreSmart { params_list })
+    }
+}
+
 pub fn route_recall(
     queries: &[SparseVector],
     truth: &[Vec<u32>],
     members: &[Vec<u32>],
     centroids: Arc<dyn Centroids>,
-    p_list: Vec<usize>,
+    selection_strategy: ShardSelectionStrategy,
     top_k: usize,
     vectors: &[SparseVector],
     seed: Option<u64>,
@@ -536,7 +615,7 @@ pub fn route_recall(
     println!("Full expected size for shards: {full_size}");
     let shard_centroids = centroids.get_centroids();
     let shards_count = shard_centroids.len();
-    let idx = build_inverted_index_owned(
+    let idx = build_inverted_index(
         shard_centroids,
         &(0..shard_centroids.len())
             .map(|i| i as u32)
@@ -546,55 +625,146 @@ pub fn route_recall(
     let results = queries
         .par_iter()
         .enumerate()
-        .map(|(qid, q)| {
-            let order = score_shards(q, &idx, shards_count);
-            let mut found: Vec<usize> = vec![0; p_list.len()];
-            let mut nodes: Vec<usize> = vec![0; p_list.len()];
-            let mut blocks: Vec<usize> = vec![0; p_list.len()];
-            let mut requests: Vec<usize> = vec![0; p_list.len()];
-            for (p_i, p) in p_list.iter().enumerate() {
-                let fetched = order
-                    .iter()
-                    .take(*p)
-                    .filter(|(_, s)| *s > 0.0)
-                    .map(|(d, _)| *d)
-                    .collect::<Vec<u32>>();
-                for d in truth[qid].iter().take(top_k) {
-                    let d_shards = &shards_of[*d as usize];
-                    if fetched.iter().any(|f| d_shards.contains(&(*f as usize))) {
-                        found[p_i] += 1;
+        .map_init(
+            || (vec![0.0_f32; shards_count], Vec::new()),
+            |(scores, touched), (qid, q)| match selection_strategy.clone() {
+                ShardSelectionStrategy::Plain { p_list } => {
+                    let p_max = p_list.iter().copied().fold(usize::MIN, usize::max);
+                    let order = score_shards(q, &idx, touched, scores, p_max);
+                    let mut found: Vec<usize> = vec![0; p_list.len()];
+                    let mut nodes: Vec<usize> = vec![0; p_list.len()];
+                    let mut blocks: Vec<usize> = vec![0; p_list.len()];
+                    let mut requests: Vec<usize> = vec![0; p_list.len()];
+                    for (p_i, p) in p_list.iter().enumerate() {
+                        let fetched = order
+                            .iter()
+                            .take(*p)
+                            .filter(|(_, s)| *s > 0.0)
+                            .map(|(d, _)| *d)
+                            .collect::<Vec<u32>>();
+                        for d in truth[qid].iter().take(top_k) {
+                            let d_shards = &shards_of[*d as usize];
+                            if fetched.iter().any(|f| d_shards.contains(&(*f as usize))) {
+                                found[p_i] += 1;
+                            }
+                        }
+                        for s in &fetched {
+                            nodes[p_i] += members[*s as usize].len();
+                        }
+                        let mut touched = touched_blocks(&fetched, &positions, &shard_bytes);
+                        blocks[p_i] = touched.len();
+                        requests[p_i] = count_requests(&mut touched);
+                    }
+                    (found, nodes, blocks, requests)
+                }
+                ShardSelectionStrategy::ScoreSmart { params_list } => {
+                    let p_max = params_list
+                        .iter()
+                        .map(|p| p.p_max)
+                        .collect::<Vec<usize>>()
+                        .iter()
+                        .copied()
+                        .fold(usize::MIN, usize::max);
+                    let order = score_shards(q, &idx, touched, scores, p_max);
+                    let mut found: Vec<usize> = vec![0; params_list.len()];
+                    let mut nodes: Vec<usize> = vec![0; params_list.len()];
+                    let mut blocks: Vec<usize> = vec![0; params_list.len()];
+                    let mut requests: Vec<usize> = vec![0; params_list.len()];
+                    for (p_i, p) in params_list.iter().enumerate() {
+                        let fetched = choose_scores(&order, p.alpha, p.p_min, p.p_max);
+                        for d in truth[qid].iter().take(top_k) {
+                            let d_shards = &shards_of[*d as usize];
+                            if fetched.iter().any(|f| d_shards.contains(&(*f as usize))) {
+                                found[p_i] += 1;
+                            }
+                        }
+                        for s in &fetched {
+                            nodes[p_i] += members[*s as usize].len();
+                        }
+                        let mut touched = touched_blocks(&fetched, &positions, &shard_bytes);
+                        blocks[p_i] = touched.len();
+                        requests[p_i] = count_requests(&mut touched);
+                    }
+                    (found, nodes, blocks, requests)
+                }
+            },
+        )
+        .collect::<Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)>>();
+    match selection_strategy {
+        ShardSelectionStrategy::Plain { p_list } => {
+            for (pi, p) in p_list.iter().enumerate() {
+                let mut total_found = 0;
+                let mut total_nodes = 0;
+                let mut total_blocks = 0;
+                let mut total_requests = 0;
+                let mut total_waves = 0;
+                // Queries that need exactly 1 wave, exactly 2 waves, 3 or more waves.
+                let mut wave_counts = [0usize; 3];
+                for r in &results {
+                    total_found += r.0[pi];
+                    total_nodes += r.1[pi];
+                    total_blocks += r.2[pi];
+                    total_requests += r.3[pi];
+                    let waves = r.3[pi].div_ceil(MAX_IN_FLIGHT);
+                    total_waves += waves;
+                    if waves > 0 {
+                        wave_counts[(waves - 1).min(2)] += 1;
                     }
                 }
-                for s in &fetched {
-                    nodes[p_i] += members[*s as usize].len();
-                }
-                let mut touched = touched_blocks(&fetched, &positions, &shard_bytes);
-                blocks[p_i] = touched.len();
-                requests[p_i] = count_requests(&mut touched);
+                let share = |c: usize| 100.0 * c as f32 / queries.len() as f32;
+                println!(
+                    "Fetching {} shards\nRecall@{}: {}\nTotal nodes per query: {}\nTotal blocks per query: {}\nTotal requests per query: {}\nWaves per query: {:.2} (1 wave: {:.1}%, 2 waves: {:.1}%, 3+ waves: {:.1}%)",
+                    *p,
+                    top_k,
+                    total_found as f32 / (queries.len() * top_k) as f32,
+                    total_nodes as f32 / queries.len() as f32,
+                    total_blocks as f32 / queries.len() as f32,
+                    total_requests as f32 / queries.len() as f32,
+                    total_waves as f32 / queries.len() as f32,
+                    share(wave_counts[0]),
+                    share(wave_counts[1]),
+                    share(wave_counts[2]),
+                );
             }
-            (found, nodes, blocks, requests)
-        })
-        .collect::<Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)>>();
-    for (pi, p) in p_list.iter().enumerate() {
-        let mut total_found = 0;
-        let mut total_nodes = 0;
-        let mut total_blocks = 0;
-        let mut total_requests = 0;
-        for r in &results {
-            total_found += r.0[pi];
-            total_nodes += r.1[pi];
-            total_blocks += r.2[pi];
-            total_requests += r.3[pi];
         }
-        println!(
-            "Fetching {} shards\nRecall@{}: {}\nTotal nodes per query: {}\nTotal blocks per query: {}\nTotal requests per query: {}",
-            *p,
-            top_k,
-            total_found as f32 / (queries.len() * top_k) as f32,
-            total_nodes as f32 / queries.len() as f32,
-            total_blocks as f32 / queries.len() as f32,
-            total_requests as f32 / queries.len() as f32,
-        );
+        ShardSelectionStrategy::ScoreSmart { params_list } => {
+            for (pi, p) in params_list.iter().enumerate() {
+                let mut total_found = 0;
+                let mut total_nodes = 0;
+                let mut total_blocks = 0;
+                let mut total_requests = 0;
+                let mut total_waves = 0;
+                // Queries that need exactly 1 wave, exactly 2 waves, 3 or more waves.
+                let mut wave_counts = [0usize; 3];
+                for r in &results {
+                    total_found += r.0[pi];
+                    total_nodes += r.1[pi];
+                    total_blocks += r.2[pi];
+                    total_requests += r.3[pi];
+                    let waves = r.3[pi].div_ceil(MAX_IN_FLIGHT);
+                    total_waves += waves;
+                    if waves > 0 {
+                        wave_counts[(waves - 1).min(2)] += 1;
+                    }
+                }
+                let share = |c: usize| 100.0 * c as f32 / queries.len() as f32;
+                println!(
+                    "Selecting shards by score with alpha {} (min={}, max={})\nRecall@{}: {}\nTotal nodes per query: {}\nTotal blocks per query: {}\nTotal requests per query: {}\nWaves per query: {:.2} (1 wave: {:.1}%, 2 waves: {:.1}%, 3+ waves: {:.1}%)",
+                    p.alpha,
+                    p.p_min,
+                    p.p_max,
+                    top_k,
+                    total_found as f32 / (queries.len() * top_k) as f32,
+                    total_nodes as f32 / queries.len() as f32,
+                    total_blocks as f32 / queries.len() as f32,
+                    total_requests as f32 / queries.len() as f32,
+                    total_waves as f32 / queries.len() as f32,
+                    share(wave_counts[0]),
+                    share(wave_counts[1]),
+                    share(wave_counts[2]),
+                );
+            }
+        }
     }
 }
 

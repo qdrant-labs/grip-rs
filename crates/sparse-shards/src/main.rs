@@ -7,7 +7,10 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use sparse_shards::{SparseVector, shards::ShardOrdering};
+use sparse_shards::{
+    SparseVector,
+    shards::{ShardOrdering, ShardSelectionStrategy},
+};
 
 #[derive(Parser)]
 #[command(
@@ -94,8 +97,17 @@ struct ShardsArgs {
     #[arg(long, default_value_t = 10)]
     top_k: usize,
     /// Values of P (shards fetched per query), separated by commas
-    #[arg(long, value_delimiter = ',', default_value = "1,2,4,8,16,32")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "1,2,4,8,16,32",
+        conflicts_with = "score_smart"
+    )]
     p_list: Vec<usize>,
+    /// Smart shard selection instead of a fixed P: alpha|p_min|p_max triples, separated by commas
+    /// (quote the value, `|` is a shell pipe). Replaces --p-list.
+    #[arg(long, value_delimiter = ',')]
+    score_smart: Vec<String>,
     /// Summary kinds to test, separated by commas: leaders, term-sum, best-term
     #[arg(
         long,
@@ -115,9 +127,13 @@ struct ShardsArgs {
     /// Delete the file to force a rebuild. Without this option nothing is saved.
     #[arg(long)]
     cache_dir: Option<PathBuf>,
-    /// Ordering strategy for the shards (either 'random' or 'greedy_similarity')
+    /// Ordering strategy for the shards ('random', 'greedy_similarity', 'split_recursive_{k}_{min_dim}', 'top_term')
     #[arg(long, default_value_t = ShardOrdering::Random)]
     ordering: ShardOrdering,
+    /// Numbers of heaviest terms kept on documents and leaders when assigning, separated by commas.
+    /// 0 keeps all terms. Summaries always use the full documents.
+    #[arg(long, value_delimiter = ',', default_value = "0")]
+    assign_prune_n: Vec<usize>,
 }
 
 fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
@@ -186,79 +202,92 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
 
     for &shard_count in &args.shard_count {
         for &replicas in &args.replicas {
-            // The assignment does not depend on the summary strategy: do it once.
-            println!("\n=== assigning documents: shards: {shard_count}, replicas: {replicas} ===");
-            let t = Instant::now();
-            let key = AssignmentKey {
-                n_docs: docs.len() as u64,
-                count: shard_count as u64,
-                replicas: replicas as u64,
-                seed: args.seed,
-            };
-            let cache_path = args.cache_dir.as_ref().map(|dir| {
-                let stem = args
-                    .documents
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "documents".to_string());
-                dir.join(format!(
-                    "{stem}-n{}-s{shard_count}-r{replicas}-seed{}.assign",
-                    docs.len(),
-                    args.seed
-                ))
-            });
-            let cached = match &cache_path {
-                Some(p) => load_assignment(p, key)?,
-                None => None,
-            };
-            let (members, leader_points) = match cached {
-                Some(a) => {
-                    describe_shards(&a.members, docs.len(), a.fallback);
-                    eprintln!("assignment loaded from {}", cache_path.unwrap().display());
-                    (a.members, a.leader_points)
-                }
-                None => {
-                    let (members, leader_points, fallback) = assign_shards(
-                        &docs,
-                        shard_count,
-                        replicas,
-                        args.seed,
-                        args.vocab_size,
-                    )?;
-                    if let Some(p) = &cache_path {
-                        save_assignment(p, key, &members, &leader_points, fallback)?;
-                        eprintln!("assignment saved to {}", p.display());
-                    }
-                    (members, leader_points)
-                }
-            };
-            eprintln!("assignment ready in {:.1?}", t.elapsed());
-            for (name, strategy) in &runs {
+            for &prune_n in &args.assign_prune_n {
+                // The assignment does not depend on the summary strategy: do it once.
                 println!(
-                    "\n=== summary: {name}, shards: {shard_count}, replicas: {replicas}, ordering {} ===",
-                    args.ordering
+                    "\n=== assigning documents: shards: {shard_count}, replicas: {replicas}, prune: {prune_n} ==="
                 );
                 let t = Instant::now();
-                let centroids = build_centroids(
-                    strategy.clone(),
-                    shard_count,
-                    &leader_points,
-                    &docs,
-                    &members,
-                );
-                eprintln!("summaries built in {:.1?}", t.elapsed());
-                route_recall(
-                    &queries,
-                    &truth,
-                    &members,
-                    centroids,
-                    args.p_list.clone(),
-                    k,
-                    &docs,
-                    Some(args.seed),
-                    args.ordering,
-                    args.vocab_size,
-                );
+                let key = AssignmentKey {
+                    n_docs: docs.len() as u64,
+                    count: shard_count as u64,
+                    replicas: replicas as u64,
+                    prune_n: prune_n as u64,
+                    seed: args.seed,
+                };
+                let cache_path = args.cache_dir.as_ref().map(|dir| {
+                    let stem = args
+                        .documents
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "documents".to_string());
+                    dir.join(format!(
+                        "{stem}-n{}-s{shard_count}-r{replicas}-p{prune_n}-seed{}.assign",
+                        docs.len(),
+                        args.seed
+                    ))
+                });
+                let cached = match &cache_path {
+                    Some(p) => load_assignment(p, key)?,
+                    None => None,
+                };
+                let (members, leader_points) = match cached {
+                    Some(a) => {
+                        describe_shards(&a.members, docs.len(), a.fallback);
+                        eprintln!("assignment loaded from {}", cache_path.unwrap().display());
+                        (a.members, a.leader_points)
+                    }
+                    None => {
+                        let (members, leader_points, fallback) = assign_shards(
+                            &docs,
+                            shard_count,
+                            replicas,
+                            args.seed,
+                            args.vocab_size,
+                            (prune_n > 0).then_some(prune_n),
+                        )?;
+                        if let Some(p) = &cache_path {
+                            save_assignment(p, key, &members, &leader_points, fallback)?;
+                            eprintln!("assignment saved to {}", p.display());
+                        }
+                        (members, leader_points)
+                    }
+                };
+                eprintln!("assignment ready in {:.1?}", t.elapsed());
+                for (name, strategy) in &runs {
+                    println!(
+                        "\n=== summary: {name}, shards: {shard_count}, replicas: {replicas}, prune: {prune_n}, ordering {} ===",
+                        args.ordering
+                    );
+                    let t = Instant::now();
+                    let centroids = build_centroids(
+                        strategy.clone(),
+                        shard_count,
+                        &leader_points,
+                        &docs,
+                        &members,
+                    );
+                    eprintln!("summaries built in {:.1?}", t.elapsed());
+                    let selection_strategy = if args.score_smart.is_empty() {
+                        ShardSelectionStrategy::from_p_list(args.p_list.clone())
+                    } else {
+                        ShardSelectionStrategy::from_score_smart_params_string(
+                            args.score_smart.clone(),
+                        )?
+                    };
+                    route_recall(
+                        &queries,
+                        &truth,
+                        &members,
+                        centroids,
+                        selection_strategy,
+                        k,
+                        &docs,
+                        Some(args.seed),
+                        args.ordering,
+                        args.vocab_size,
+                    );
+                }
             }
         }
     }

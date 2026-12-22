@@ -8,6 +8,7 @@
 //! n_docs         u64 \
 //! count          u64  |    the settings the assignment was made with
 //! replicas       u64  |
+//! prune_n        u64  |
 //! seed           u64 /
 //! fallback       u64       documents placed by the hash fallback
 //! n_leaders      u64
@@ -35,6 +36,7 @@ pub struct AssignmentKey {
     pub count: u64,
     pub replicas: u64,
     pub seed: u64,
+    pub prune_n: u64,
 }
 
 pub struct Assignment {
@@ -58,7 +60,14 @@ pub fn save_assignment(
     let mut w = BufWriter::new(File::create(&tmp)?);
     w.write_all(MAGIC)?;
     w.write_all(&ASSIGNMENT_VERSION.to_le_bytes())?;
-    for n in [key.n_docs, key.count, key.replicas, key.seed, fallback as u64] {
+    for n in [
+        key.n_docs,
+        key.count,
+        key.replicas,
+        key.prune_n,
+        key.seed,
+        fallback as u64,
+    ] {
         w.write_all(&n.to_le_bytes())?;
     }
     w.write_all(&(leader_points.len() as u64).to_le_bytes())?;
@@ -128,6 +137,7 @@ pub fn load_assignment(path: &Path, key: AssignmentKey) -> Result<Option<Assignm
         n_docs: r.u64()?,
         count: r.u64()?,
         replicas: r.u64()?,
+        prune_n: r.u64()?,
         seed: r.u64()?,
     };
     if found != key {
