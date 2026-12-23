@@ -15,32 +15,80 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 
+/// "No slot": the end marker of the LRU list (like `null`). Slot numbers are `u32`, so the
+/// largest value can never be a real slot.
 const NONE: u32 = u32::MAX;
 
+/// Where a slot is in its life. A slot moves like this:
+///
+/// ```text
+///            reserve()                  write ok
+///   Free ───────────────▶ Filling ───────────────────▶ Ready
+///    ▲                       │  ▲                        │
+///    │      write failed     │  │   eviction: reserve()  │
+///    └───────────────────────┘  └────────────────────────┘
+///                                 (old block forgotten, same slot reused)
+/// ```
+///
+/// Every slot starts `Free`. It goes back to `Free` only after a failed write. A `Ready`
+/// slot is never emptied: it is taken over by a new block (eviction) and becomes
+/// `Filling` again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
+    /// Holds nothing. Its number is in `Inner::free`. Not in the LRU list, not in the map.
     Free,
-    /// Reserved by an insert that is still writing. Not visible to readers.
+    /// Reserved by an insert that is still writing the bytes (outside the lock).
+    /// Not in the LRU list, not in the map, so readers cannot see it. It has `pins == 1`
+    /// as a second guard, so `reserve()` can never hand it out twice.
     Filling,
+    /// Holds a full block. Is in the map (block -> slot) and in the LRU list.
+    /// Readers may use it; it may be evicted when `pins == 0`.
     Ready,
 }
 
+/// Bookkeeping for one 16 KiB cell of the cache file. The bytes are NOT here: they are in
+/// the file at offset `slot_number * block_size`. Only the description lives in memory.
 struct Slot {
+    /// Which block of `shards.bin` is stored here. Only meaningful when `state == Ready`.
     block: u64,
+    /// How many bytes are really stored (the last block of the file can be shorter than
+    /// `block_size`). Only meaningful when `state == Ready`.
     len: u32,
+    /// Neighbour towards the head (more recently used). `NONE` if this slot is the head
+    /// or is not in the list.
     prev: u32,
+    /// Neighbour towards the tail (less recently used). `NONE` if this slot is the tail
+    /// or is not in the list.
     next: u32,
+    /// Number of users that need the bytes to stay put right now. A reader adds 1 in
+    /// `get_many` and removes it after its read. An insert holds 1 while it writes.
+    /// `reserve()` never takes a slot with `pins > 0`.
     pins: u32,
     state: State,
 }
 
+/// Everything that needs the lock. It has three views of the same slots; they must always
+/// agree (every change below happens while the mutex is held):
+///
+/// ```text
+///   map   block 92 ─▶ slot 2          "where is this block?"       (only Ready slots)
+///   free  [7, 5]                      "which slots are empty?"      (only Free slots)
+///   list  head ⇄ 4 ⇄ 0 ⇄ 2 ⇄ 1 ⇄ 3 tail    "who was used when?"    (only Ready slots)
+///         newest                 oldest
+/// ```
+///
+/// The list is doubly linked through `Slot::prev` / `Slot::next` (slot numbers, not
+/// pointers). That makes "move to front" and "remove from the middle" cost O(1).
 struct Inner {
+    /// Block number -> slot number. Contains exactly the `Ready` slots.
     map: HashMap<u64, u32>,
+    /// All slots, indexed by slot number. The length never changes after `create`.
     slots: Vec<Slot>,
+    /// Numbers of the `Free` slots (used as a stack).
     free: Vec<u32>,
     /// Most recently used slot.
     head: u32,
-    /// Least recently used slot.
+    /// Least recently used slot. This is where eviction starts looking.
     tail: u32,
     hits: u64,
     misses: u64,
@@ -48,6 +96,13 @@ struct Inner {
 }
 
 impl Inner {
+    /// Cuts slot `s` out of the LRU list and joins its two neighbours together:
+    ///
+    /// ```text
+    ///   before:  prev ⇄ s ⇄ next        after:  prev ⇄ next        (s: prev = next = NONE)
+    /// ```
+    /// If `s` was the head (no `prev`), `next` becomes the head. If it was the tail
+    /// (no `next`), `prev` becomes the tail.
     fn unlink(&mut self, s: u32) {
         let (prev, next) = (self.slots[s as usize].prev, self.slots[s as usize].next);
         if prev != NONE {
@@ -64,6 +119,8 @@ impl Inner {
         self.slots[s as usize].next = NONE;
     }
 
+    /// Puts slot `s` (which must not be in the list now) at the head: "used just now".
+    /// "Touch" = `unlink(s)` followed by `push_front(s)`.
     fn push_front(&mut self, s: u32) {
         self.slots[s as usize].prev = NONE;
         self.slots[s as usize].next = self.head;
@@ -76,7 +133,19 @@ impl Inner {
         }
     }
 
-    /// Finds a slot to write into: a free one, or the least recently used one nobody reads.
+    /// Finds a slot to write into and takes it out of circulation. Two cases:
+    ///
+    /// 1. A `Free` slot exists: use it.
+    /// 2. The cache is full: walk the list from the tail (oldest) towards the head and take
+    ///    the first slot that is `Ready` and has `pins == 0`. Its old block is forgotten
+    ///    (removed from the list and the map) and that is the eviction. Pinned slots are
+    ///    skipped, so a reader never loses its bytes under it.
+    ///
+    /// Returns `None` if every slot is pinned or being filled; the caller then just does
+    /// not cache this block.
+    ///
+    /// On return the slot is in neither the list, the map, nor `free`. The caller must set
+    /// it to `Filling` (while writing) and then to `Ready` or back to `Free`.
     fn reserve(&mut self) -> Option<u32> {
         if let Some(s) = self.free.pop() {
             return Some(s);
@@ -157,7 +226,15 @@ impl BlockCache {
 
     /// Returns the cached blocks among `blocks`, and the blocks that are not cached.
     /// Cached blocks count as used now.
+    ///
+    /// Three phases, so the lock is never held during disk reads:
+    /// 1. (locked) for each block found `Ready`: pin its slot, move it to the list head,
+    ///    count a hit. Otherwise count a miss.
+    /// 2. (unlocked) read the bytes of the pinned slots from the file. The pin guarantees
+    ///    no `insert` can reuse the slot meanwhile.
+    /// 3. (locked) remove the pins.
     pub fn get_many(&self, blocks: &[u64]) -> std::io::Result<(Vec<(u64, Bytes)>, Vec<u64>)> {
+        // (block number, slot number, bytes stored in the slot)
         let mut pinned: Vec<(u64, u32, u32)> = Vec::new();
         let mut missing = Vec::new();
         {
@@ -204,6 +281,18 @@ impl BlockCache {
 
     /// Puts a block in the cache. Does nothing if the block is already there, or if every slot
     /// is in use by a reader.
+    ///
+    /// Also three phases:
+    /// 1. (locked) already cached? Just touch it and stop. Otherwise `reserve()` a slot
+    ///    (free, or the evicted oldest one) and mark it `Filling` with one pin.
+    /// 2. (unlocked) write the bytes into the file at the slot's offset.
+    /// 3. (locked) success: fill in `block`/`len`, mark `Ready`, add to the map and to the
+    ///    list head. Failure: mark `Free` and return the slot to the free stack. The old
+    ///    block that was evicted in phase 1 stays forgotten, which is fine for a cache.
+    ///
+    /// Note: two inserts of the same new block at the same moment could both pass phase 1
+    /// and fill two slots. The fetcher normally avoids this (one task fetches a given block
+    /// at a time), so it is not handled here.
     pub fn insert(&self, block: u64, data: &[u8]) -> std::io::Result<()> {
         let Some(file) = self.file.as_ref() else {
             return Ok(());
