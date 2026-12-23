@@ -5,3 +5,7 @@ msmarco-*-index/
 presentation/
 results/
 __pycache__/
+shard-cache/
+shards-cache/
+shards-*.log
+shards-*.err

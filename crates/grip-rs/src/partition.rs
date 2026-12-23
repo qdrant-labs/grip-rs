@@ -12,7 +12,11 @@ pub const MAX_LEAF_LENGTH: usize = 1024;
 pub const MAX_DEPTH: usize = 5;
 pub const LEADER_FRACTION: f64 = 0.001;
 
-fn random_sample<T: Clone, R: Rng + ?Sized>(pool: &[T], size: usize, mut rng: &mut R) -> Vec<T> {
+pub fn random_sample<T: Clone, R: Rng + ?Sized>(
+    pool: &[T],
+    size: usize,
+    mut rng: &mut R,
+) -> Vec<T> {
     let sampled = pool
         .choose_iter(&mut rng)
         .unwrap()

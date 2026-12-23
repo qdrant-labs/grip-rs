@@ -201,17 +201,38 @@ pub fn compact(
             &index_output.term_max,
             max_query_dims,
         );
-        let found = run_beam_search(
-            q8,
-            &mut visited,
-            &mut entry_points,
-            &packed,
-            &mut dense,
-            &internal_graph,
-            ef,
-            patience,
-            &no_tombstones,
-        )?;
+        let mut found = vec![];
+        #[cfg(not(feature = "partitioning"))]
+        {
+            found = run_beam_search(
+                q8,
+                &mut visited,
+                &mut entry_points,
+                &packed,
+                &mut dense,
+                &internal_graph,
+                ef,
+                patience,
+                &no_tombstones,
+            )?;
+        }
+        #[cfg(feature = "partitioning")]
+        {
+            let (f, _, _, _) = run_beam_search(
+                q8,
+                &mut visited,
+                &mut entry_points,
+                &packed,
+                &mut dense,
+                &internal_graph,
+                ef,
+                patience,
+                &no_tombstones,
+                &[],
+                1,
+            )?;
+            found = f;
+        }
 
         // exact scores, like the refine step of the build
         let pool: Vec<(u32, f32)> = found

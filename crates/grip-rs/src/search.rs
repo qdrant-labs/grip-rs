@@ -118,6 +118,7 @@ pub fn compute_entry_points(
     entry_points
 }
 
+#[cfg(not(feature = "partitioning"))]
 pub fn run_beam_search(
     q8: &QuantizedSparseVector,
     visited: &mut Visited,
@@ -200,6 +201,125 @@ pub fn run_beam_search(
     Ok(res)
 }
 
+#[cfg(feature = "partitioning")]
+pub fn run_beam_search(
+    q8: &QuantizedSparseVector,
+    visited: &mut Visited,
+    entry_points: &mut Vec<u32>,
+    vectors_and_sketches: &VectorsAndSketches,
+    dense: &mut Vec<u8>,
+    graph: &[u32],
+    ef: usize,
+    patience: usize,
+    tombstones: &Tombstones,
+    home_of: &[u32],
+    width: usize,
+) -> Result<(Vec<(Reverse<u32>, u32)>, usize, usize, usize), String> {
+    let mut candidates: BinaryHeap<(u32, u32)> = BinaryHeap::new();
+    let mut results: BinaryHeap<(Reverse<u32>, u32)> = BinaryHeap::new();
+    visited.counter += 1; // move this line above the seeding
+    entry_points.sort_unstable();
+    entry_points.dedup();
+    for &e in entry_points.iter() {
+        visited.visited[e as usize] = visited.counter;
+        let mut score = 0u32;
+        let sketch = vectors_and_sketches.get(e as usize);
+        if sketch.is_none() {
+            return Err("Tried to read an out-of-bounds vector".to_string());
+        }
+        let sketch = sketch.unwrap();
+        for (i, w) in sketch.0.iter().zip(sketch.1.iter()) {
+            score += *w as u32 * dense[*i as usize] as u32;
+        }
+        candidates.push((score, e));
+        if !tombstones.is_deleted(e) {
+            maybe_add_result(&mut results, ef, score, e);
+        }
+    }
+    let mut no_change = 0;
+    // nodes whose sketch was scored: the entry points, then each new neighbor
+    let mut scored = entry_points.len();
+    // a round only counts if it needs a page that was not fetched before
+    let mut rounds = 0;
+    let mut pages: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // returns true if the page of `point` is new
+    // an empty table means nobody tracks pages (the build and compact calls)
+    fn touch(home_of: &[u32], pages: &mut std::collections::HashSet<u32>, point: u32) -> bool {
+        if home_of.is_empty() {
+            return false;
+        }
+        pages.insert(home_of[point as usize])
+    }
+
+    while !candidates.is_empty() && no_change < patience {
+        let mut batch: Vec<u32> = Vec::with_capacity(width);
+        for _ in 0..width {
+            if candidates.len() > 0 {
+                let (_, node) = candidates.pop().unwrap();
+                batch.push(node);
+            } else {
+                break;
+            }
+        }
+
+        let mut fetched = false;
+
+        for node in batch {
+            let mut changed = false;
+            fetched |= touch(home_of, &mut pages, node);
+            for nb in &graph[(node as usize) * 64..(node as usize + 1) * 64] {
+                if *nb == u32::MAX {
+                    break;
+                }
+                fetched |= touch(home_of, &mut pages, *nb);
+                if visited.visited[*nb as usize] != visited.counter {
+                    visited.visited[*nb as usize] = visited.counter;
+                    scored += 1;
+                    let mut score = 0u32;
+                    let sketch = vectors_and_sketches.get(*nb as usize);
+                    if sketch.is_none() {
+                        return Err("Tried to read an out-of-bounds vector".to_string());
+                    }
+                    let sketch = sketch.unwrap();
+                    for (i, w) in sketch.0.iter().zip(sketch.1.iter()) {
+                        score += *w as u32 * dense[*i as usize] as u32;
+                    }
+                    if tombstones.is_deleted(*nb) {
+                        // only add to candidates if it is good enough to enter
+                        // results pool
+                        if results.len() < ef || results.peek().unwrap().0.0 < score {
+                            candidates.push((score, *nb));
+                        }
+                        continue;
+                    }
+                    let added = maybe_add_result(&mut results, ef, score, *nb);
+                    if added {
+                        candidates.push((score, *nb));
+                        changed = true;
+                    }
+                }
+            }
+            // count each expanded node on its own, as width 1 does
+            if !changed {
+                no_change += 1;
+            }
+        }
+
+        if fetched {
+            rounds += 1;
+        }
+    }
+
+    let res = results.into_sorted_vec();
+
+    // reset dense for reuse
+    for t in q8.indices.iter() {
+        dense[*t as usize] = 0;
+    }
+
+    Ok((res, rounds, pages.len(), scored))
+}
+
 pub fn rescore(
     ids: &mut Vec<u32>,
     query: &SparseVector,
@@ -241,6 +361,7 @@ pub fn rescore(
     Ok(exact_scores.iter().map(|(i, v)| (*i, *v)).collect())
 }
 
+#[cfg(not(feature = "partitioning"))]
 pub fn search(
     query: &SparseVector,
     vectors_and_sketches: &VectorsAndSketches,
@@ -284,6 +405,56 @@ pub fn search(
     )
 }
 
+#[cfg(feature = "partitioning")]
+pub fn search(
+    query: &SparseVector,
+    vectors_and_sketches: &VectorsAndSketches,
+    index_output: &IndexOutput,
+    params: &SearchParams,
+    visited: &mut Visited,
+    dense: &mut Vec<u8>,
+    dense_rescoring: &mut Vec<f32>,
+    sparse_vectors_mmap: &Mmap,
+    tombstones: &Tombstones,
+    home_of: &[u32],
+    width: usize,
+) -> Result<(Vec<(u32, f32)>, usize, usize, usize), String> {
+    let q8 = query.quantize(vectors_and_sketches.scale)?;
+    for (t, w) in q8.indices.iter().zip(q8.values.iter()) {
+        dense[*t as usize] = *w;
+    }
+    let mut by_impact = q8.clone();
+    let mut entry_points = compute_entry_points(
+        &mut by_impact,
+        &index_output.seeds,
+        &index_output.term_max,
+        params.max_query_dims,
+    );
+    let (res, rounds, pages, scored) = run_beam_search(
+        &q8,
+        visited,
+        &mut entry_points,
+        vectors_and_sketches,
+        dense,
+        &index_output.graph,
+        params.ef,
+        params.patience,
+        tombstones,
+        home_of,
+        width,
+    )?;
+    let mut ids = res.iter().map(|v| v.1).collect();
+    let fin_res = rescore(
+        &mut ids,
+        query,
+        sparse_vectors_mmap,
+        dense_rescoring,
+        &params,
+    )?;
+    Ok((fin_res, rounds, pages, scored))
+}
+
+#[cfg(not(feature = "partitioning"))]
 pub fn search_all(
     query: &SparseVector,
     vectors_and_sketches: &VectorsAndSketches,
@@ -321,4 +492,48 @@ pub fn search_all(
     hits.sort_by(|a, b| b.1.total_cmp(&a.1));
     hits.truncate(params.top_k);
     Ok(hits)
+}
+
+#[cfg(feature = "partitioning")]
+pub fn search_all(
+    query: &SparseVector,
+    vectors_and_sketches: &VectorsAndSketches,
+    index_output: &IndexOutput,
+    params: &SearchParams,
+    visited: &mut Visited,
+    dense: &mut Vec<u8>,
+    dense_rescoring: &mut Vec<f32>,
+    sparse_vectors_mmap: &Mmap,
+    tombstones: &Tombstones,
+    delta_base: u32,
+    delta: &Delta,
+    delta_acc: &mut Vec<f32>,
+    home_of: &[u32],
+    width: usize,
+) -> Result<(Vec<(u32, f32)>, usize, usize, usize), String> {
+    let (mut hits, rounds, pages, scored) = search(
+        query,
+        vectors_and_sketches,
+        index_output,
+        params,
+        visited,
+        dense,
+        dense_rescoring,
+        sparse_vectors_mmap,
+        tombstones,
+        home_of,
+        width,
+    )?;
+    let mut delta_hits = delta_search(
+        delta,
+        query,
+        params.top_k,
+        tombstones,
+        delta_base,
+        delta_acc,
+    );
+    hits.append(&mut delta_hits);
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+    hits.truncate(params.top_k);
+    Ok((hits, rounds, pages, scored))
 }
