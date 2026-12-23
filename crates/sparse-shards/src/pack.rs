@@ -1,0 +1,104 @@
+//! Builds the packed index (see `format.rs`) from a set of documents.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use grip_rs::SparseVector;
+
+use crate::cache::{AssignmentKey, load_assignment, save_assignment};
+use crate::format::write_index;
+use crate::shards::{
+    CentroidStrategy, ShardOrdering, assign_shards, build_centroids, compute_layout,
+    compute_shard_bytes, describe_shards,
+};
+
+pub struct PackConfig {
+    pub shard_count: usize,
+    pub replicas: usize,
+    /// Terms kept per document and leader when assigning. 0 keeps all terms.
+    pub prune_n: usize,
+    pub seed: u64,
+    pub vocab_size: usize,
+    pub strategy: CentroidStrategy,
+    pub ordering: ShardOrdering,
+    /// Where the assignment is saved and reused. `None` means no cache.
+    pub assignment_cache: Option<PathBuf>,
+    pub out_dir: PathBuf,
+}
+
+pub fn pack(docs: &[SparseVector], cfg: &PackConfig) -> Result<(), String> {
+    let key = AssignmentKey {
+        n_docs: docs.len() as u64,
+        count: cfg.shard_count as u64,
+        replicas: cfg.replicas as u64,
+        prune_n: cfg.prune_n as u64,
+        seed: cfg.seed,
+    };
+    let t = Instant::now();
+    let cached = match &cfg.assignment_cache {
+        Some(p) => load_assignment(p, key)?,
+        None => None,
+    };
+    let (members, leader_points) = match cached {
+        Some(a) => {
+            describe_shards(&a.members, docs.len(), a.fallback);
+            eprintln!("assignment loaded in {:.1?}", t.elapsed());
+            (a.members, a.leader_points)
+        }
+        None => {
+            let (members, leader_points, fallback) = assign_shards(
+                docs,
+                cfg.shard_count,
+                cfg.replicas,
+                cfg.seed,
+                cfg.vocab_size,
+                (cfg.prune_n > 0).then_some(cfg.prune_n),
+            )?;
+            if let Some(p) = &cfg.assignment_cache {
+                save_assignment(p, key, &members, &leader_points, fallback)
+                    .map_err(|e| e.to_string())?;
+            }
+            eprintln!("documents assigned in {:.1?}", t.elapsed());
+            (members, leader_points)
+        }
+    };
+
+    let t = Instant::now();
+    let centroids = build_centroids(
+        cfg.strategy.clone(),
+        cfg.shard_count,
+        &leader_points,
+        docs,
+        &members,
+    );
+    eprintln!("summaries built in {:.1?}", t.elapsed());
+
+    let t = Instant::now();
+    let shard_bytes = compute_shard_bytes(centroids.clone(), &members, docs);
+    let (order, positions, full_size) = compute_layout(
+        cfg.ordering,
+        centroids.clone(),
+        &members,
+        &shard_bytes,
+        Some(cfg.seed),
+    )?;
+    eprintln!("shards ordered ({}) in {:.1?}", cfg.ordering, t.elapsed());
+
+    let t = Instant::now();
+    write_index(
+        &cfg.out_dir,
+        docs,
+        &members,
+        centroids.get_centroids(),
+        &order,
+        &positions,
+        cfg.vocab_size,
+    )?;
+    eprintln!(
+        "index written to {} in {:.1?}: shard file {} bytes",
+        cfg.out_dir.display(),
+        t.elapsed(),
+        full_size
+    );
+    Ok(())
+}

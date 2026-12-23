@@ -26,6 +26,107 @@ struct Cli {
 enum Command {
     /// Offline check of shard routing: recall allowed by the best P shards (no index is built)
     Shards(ShardsArgs),
+    /// Build the packed index (`headers.bin` and `shards.bin`) that `sparse-shards-server` reads
+    Pack(PackArgs),
+}
+
+#[derive(Args)]
+struct PackArgs {
+    /// Path to the documents file (Seismic binary format)
+    #[arg(long)]
+    documents: PathBuf,
+    /// Use only the first N documents
+    #[arg(long)]
+    n_documents: Option<usize>,
+    /// Vocabulary size
+    #[arg(long)]
+    vocab_size: usize,
+    /// Folder that receives `headers.bin` and `shards.bin`
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// Number of shards
+    #[arg(long)]
+    shard_count: usize,
+    /// Number of shards each document goes to
+    #[arg(long, default_value_t = 1)]
+    replicas: usize,
+    /// Summary kind: leaders, term-sum, best-term
+    #[arg(long, default_value = "term-sum")]
+    strategy: String,
+    /// Number of terms kept in a shard summary
+    #[arg(long, default_value_t = 100)]
+    keep_m: usize,
+    /// How to rescale term-sum and best-term summaries: none, averaging, norm
+    #[arg(long, default_value = "averaging")]
+    adapter: String,
+    /// Terms kept on documents and leaders when assigning. 0 keeps all terms.
+    #[arg(long, default_value_t = 0)]
+    assign_prune_n: usize,
+    /// Ordering strategy for the shards ('random', 'greedy_similarity', 'recursive_split_{k}_{min_size}', 'top_term')
+    #[arg(long, default_value_t = ShardOrdering::Random)]
+    ordering: ShardOrdering,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Folder where the document-to-shard assignment is saved and reused (see `shards --cache-dir`)
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
+fn run_pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
+    use sparse_shards::cache::{AssignmentKey, assignment_file_name};
+    use sparse_shards::pack::{PackConfig, pack};
+    use sparse_shards::shards::{Adapter, CentroidStrategy};
+
+    let docs = read_seismic_bin(&args.documents, args.n_documents)?;
+    eprintln!("read {} documents", docs.len());
+    let adapter = Some(match args.adapter.as_str() {
+        "none" => Adapter::None,
+        "averaging" => Adapter::Averaging,
+        "norm" => Adapter::Norm,
+        other => return Err(format!("unknown adapter: {other}").into()),
+    });
+    let strategy = match args.strategy.as_str() {
+        "leaders" => CentroidStrategy::Leaders,
+        "term-sum" => CentroidStrategy::TermSum {
+            keep_m: args.keep_m,
+            vocab_size: args.vocab_size,
+            adapter,
+        },
+        "best-term" => CentroidStrategy::BestTerm {
+            keep_m: args.keep_m,
+            vocab_size: args.vocab_size,
+            adapter,
+        },
+        other => return Err(format!("unknown strategy: {other}").into()),
+    };
+    let assignment_cache = args.cache_dir.as_ref().map(|dir| {
+        let stem = args
+            .documents
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "documents".to_string());
+        let key = AssignmentKey {
+            n_docs: docs.len() as u64,
+            count: args.shard_count as u64,
+            replicas: args.replicas as u64,
+            prune_n: args.assign_prune_n as u64,
+            seed: args.seed,
+        };
+        dir.join(assignment_file_name(&stem, key))
+    });
+    let cfg = PackConfig {
+        shard_count: args.shard_count,
+        replicas: args.replicas,
+        prune_n: args.assign_prune_n,
+        seed: args.seed,
+        vocab_size: args.vocab_size,
+        strategy,
+        ordering: args.ordering,
+        assignment_cache,
+        out_dir: args.out_dir,
+    };
+    pack(&docs, &cfg)?;
+    Ok(())
 }
 
 fn read_u32(reader: &mut impl Read) -> Result<u32, String> {
@@ -101,13 +202,18 @@ struct ShardsArgs {
         long,
         value_delimiter = ',',
         default_value = "1,2,4,8,16,32",
-        conflicts_with = "score_smart"
+        conflicts_with_all = ["score_smart", "smart_rounds"]
     )]
     p_list: Vec<usize>,
     /// Smart shard selection instead of a fixed P: alpha|p_min|p_max triples, separated by commas
     /// (quote the value, `|` is a shell pipe). Replaces --p-list.
     #[arg(long, value_delimiter = ',')]
     score_smart: Vec<String>,
+    /// Fetch shards in rounds: t|round_size|max_rounds triples, separated by commas (quote the
+    /// value). After each round, stop if fewer than t of the best top-k documents came from it.
+    /// Replaces --p-list.
+    #[arg(long, value_delimiter = ',', conflicts_with = "score_smart")]
+    smart_rounds: Vec<String>,
     /// Summary kinds to test, separated by commas: leaders, term-sum, best-term
     #[arg(
         long,
@@ -138,7 +244,9 @@ struct ShardsArgs {
 
 fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-    use sparse_shards::cache::{AssignmentKey, load_assignment, save_assignment};
+    use sparse_shards::cache::{
+        AssignmentKey, assignment_file_name, load_assignment, save_assignment,
+    };
     use sparse_shards::shards::{
         Adapter, CentroidStrategy, assign_shards, build_centroids, describe_shards, route_recall,
     };
@@ -221,11 +329,7 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "documents".to_string());
-                    dir.join(format!(
-                        "{stem}-n{}-s{shard_count}-r{replicas}-p{prune_n}-seed{}.assign",
-                        docs.len(),
-                        args.seed
-                    ))
+                    dir.join(assignment_file_name(&stem, key))
                 });
                 let cached = match &cache_path {
                     Some(p) => load_assignment(p, key)?,
@@ -268,7 +372,11 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
                         &members,
                     );
                     eprintln!("summaries built in {:.1?}", t.elapsed());
-                    let selection_strategy = if args.score_smart.is_empty() {
+                    let selection_strategy = if !args.smart_rounds.is_empty() {
+                        ShardSelectionStrategy::from_smart_rounds_params_strings(
+                            args.smart_rounds.clone(),
+                        )?
+                    } else if args.score_smart.is_empty() {
                         ShardSelectionStrategy::from_p_list(args.p_list.clone())
                     } else {
                         ShardSelectionStrategy::from_score_smart_params_string(
@@ -297,5 +405,6 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
         Command::Shards(args) => run_shards(args),
+        Command::Pack(args) => run_pack(args),
     }
 }
