@@ -123,7 +123,7 @@ impl Engine {
                 touched: Vec::new(),
             });
             let order = score_shards(
-                &q,
+                &*q,
                 &me.index,
                 &mut scratch.touched,
                 &mut scratch.scores,

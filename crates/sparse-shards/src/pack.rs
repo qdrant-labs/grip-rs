@@ -8,8 +8,8 @@ use grip_rs::SparseVector;
 use crate::cache::{AssignmentKey, load_assignment, save_assignment};
 use crate::format::write_index;
 use crate::shards::{
-    CentroidStrategy, ShardOrdering, assign_shards, build_centroids, compute_layout,
-    compute_shard_bytes, describe_shards,
+    CentroidStrategy, RefinementStrategy, ShardOrdering, assign_shards, build_centroids,
+    compute_layout, compute_shard_bytes, describe_shards, refine_and_rebuild,
 };
 
 pub struct PackConfig {
@@ -23,6 +23,12 @@ pub struct PackConfig {
     pub ordering: ShardOrdering,
     /// Where the assignment is saved and reused. `None` means no cache.
     pub assignment_cache: Option<PathBuf>,
+    /// Applied after the assignment and before the layout. Never cached.
+    pub refine: RefinementStrategy,
+    /// Number of refinement passes (each one rebuilds the summaries).
+    pub refine_passes: usize,
+    /// Share of documents copied into their best other shard after the passes. Never cached.
+    pub copy_budget: Option<f32>,
     pub out_dir: PathBuf,
 }
 
@@ -39,7 +45,7 @@ pub fn pack(docs: &[SparseVector], cfg: &PackConfig) -> Result<(), String> {
         Some(p) => load_assignment(p, key)?,
         None => None,
     };
-    let (members, leader_points) = match cached {
+    let (mut members, leader_points) = match cached {
         Some(a) => {
             describe_shards(&a.members, docs.len(), a.fallback);
             eprintln!("assignment loaded in {:.1?}", t.elapsed());
@@ -71,6 +77,18 @@ pub fn pack(docs: &[SparseVector], cfg: &PackConfig) -> Result<(), String> {
         docs,
         &members,
     );
+    let centroids = refine_and_rebuild(
+        &cfg.refine,
+        cfg.strategy.clone(),
+        cfg.shard_count,
+        &leader_points,
+        docs,
+        &mut members,
+        centroids,
+        cfg.vocab_size,
+        cfg.refine_passes,
+        cfg.copy_budget,
+    )?;
     eprintln!("summaries built in {:.1?}", t.elapsed());
 
     let t = Instant::now();

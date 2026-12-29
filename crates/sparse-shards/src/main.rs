@@ -70,13 +70,25 @@ struct PackArgs {
     /// Folder where the document-to-shard assignment is saved and reused (see `shards --cache-dir`)
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Refinement after the assignment: `none`, or `p_max;max_size;margin` (quote it). Applied
+    /// before the layout, so it reaches `shards.bin`. Not saved in the cache. Needs term-sum.
+    #[arg(long, default_value = "none")]
+    refine: String,
+    /// How many refinement passes to run (each one rebuilds the summaries)
+    #[arg(long, default_value_t = 1)]
+    refine_passes: usize,
+    /// Copy this share of the documents (the worst fitting ones) into their best other shard,
+    /// after the refinement passes. For example 0.05 copies 5% of the documents. Needs --refine.
+    #[arg(long)]
+    copy_budget: Option<f32>,
 }
 
 fn run_pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
     use sparse_shards::cache::{AssignmentKey, assignment_file_name};
     use sparse_shards::pack::{PackConfig, pack};
-    use sparse_shards::shards::{Adapter, CentroidStrategy};
+    use sparse_shards::shards::{Adapter, CentroidStrategy, RefinementStrategy};
 
+    let refine = args.refine.parse::<RefinementStrategy>()?;
     let docs = read_seismic_bin(&args.documents, args.n_documents)?;
     eprintln!("read {} documents", docs.len());
     let adapter = Some(match args.adapter.as_str() {
@@ -123,6 +135,9 @@ fn run_pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
         strategy,
         ordering: args.ordering,
         assignment_cache,
+        refine,
+        refine_passes: args.refine_passes,
+        copy_budget: args.copy_budget,
         out_dir: args.out_dir,
     };
     pack(&docs, &cfg)?;
@@ -197,6 +212,9 @@ struct ShardsArgs {
     /// Size of the exact result set to find
     #[arg(long, default_value_t = 10)]
     top_k: usize,
+    /// Also print where the true neighbours sit in the routing order (a diagnostic)
+    #[arg(long)]
+    rank_report: bool,
     /// Values of P (shards fetched per query), separated by commas
     #[arg(
         long,
@@ -225,6 +243,19 @@ struct ShardsArgs {
     /// Each strategy runs once for each adapter. `leaders` ignores it.
     #[arg(long, value_delimiter = ',', default_value = "none")]
     adapters: Vec<String>,
+    /// Refinement after the assignment, separated by commas: `none`, or `p_max;max_size;margin`
+    /// (quote the value, `;` is a shell separator). Moves documents to a better fitting shard,
+    /// then rebuilds the summaries. Not saved in the assignment cache. Needs term-sum summaries.
+    #[arg(long, value_delimiter = ',', default_value = "none")]
+    refine: Vec<String>,
+    /// How many refinement passes to run (each one rebuilds the summaries). Used with --refine.
+    #[arg(long, default_value_t = 1)]
+    refine_passes: usize,
+    /// Copy this share of the documents (the worst fitting ones) into their best other shard,
+    /// after the refinement passes, separated by commas (0.05 copies 5%). Each budget runs once
+    /// for each --refine entry. Needs --refine.
+    #[arg(long, value_delimiter = ',')]
+    copy_budget: Vec<f32>,
     /// Seed of the random generators
     #[arg(long, default_value_t = 42)]
     seed: u64,
@@ -248,7 +279,8 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
         AssignmentKey, assignment_file_name, load_assignment, save_assignment,
     };
     use sparse_shards::shards::{
-        Adapter, CentroidStrategy, assign_shards, build_centroids, describe_shards, route_recall,
+        Adapter, CentroidStrategy, RefinementStrategy, assign_shards, build_centroids,
+        describe_shards, neighbour_rank_report, refine_and_rebuild, route_recall,
     };
 
     let docs = read_seismic_bin(&args.documents, args.n_documents)?;
@@ -308,6 +340,22 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let refinements = args
+        .refine
+        .iter()
+        .map(|r| r.parse::<RefinementStrategy>().map(|p| (r.clone(), p)))
+        .collect::<Result<Vec<(String, RefinementStrategy)>, String>>()?;
+    // every refinement setting, with and without each copy budget
+    let copy_budgets: Vec<Option<f32>> = if args.copy_budget.is_empty() {
+        vec![None]
+    } else {
+        args.copy_budget.iter().map(|b| Some(*b)).collect()
+    };
+    let variants = refinements
+        .iter()
+        .flat_map(|(n, r)| copy_budgets.iter().map(move |c| (n, r, *c)))
+        .collect::<Vec<(&String, &RefinementStrategy, Option<f32>)>>();
+
     for &shard_count in &args.shard_count {
         for &replicas in &args.replicas {
             for &prune_n in &args.assign_prune_n {
@@ -359,42 +407,84 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
                 };
                 eprintln!("assignment ready in {:.1?}", t.elapsed());
                 for (name, strategy) in &runs {
-                    println!(
-                        "\n=== summary: {name}, shards: {shard_count}, replicas: {replicas}, prune: {prune_n}, ordering {} ===",
-                        args.ordering
-                    );
-                    let t = Instant::now();
-                    let centroids = build_centroids(
-                        strategy.clone(),
-                        shard_count,
-                        &leader_points,
-                        &docs,
-                        &members,
-                    );
-                    eprintln!("summaries built in {:.1?}", t.elapsed());
-                    let selection_strategy = if !args.smart_rounds.is_empty() {
-                        ShardSelectionStrategy::from_smart_rounds_params_strings(
-                            args.smart_rounds.clone(),
-                        )?
-                    } else if args.score_smart.is_empty() {
-                        ShardSelectionStrategy::from_p_list(args.p_list.clone())
-                    } else {
-                        ShardSelectionStrategy::from_score_smart_params_string(
-                            args.score_smart.clone(),
-                        )?
-                    };
-                    route_recall(
-                        &queries,
-                        &truth,
-                        &members,
-                        centroids,
-                        selection_strategy,
-                        k,
-                        &docs,
-                        Some(args.seed),
-                        args.ordering,
-                        args.vocab_size,
-                    );
+                    for (refine_name, refine, copy_budget) in &variants {
+                        if !matches!(refine, RefinementStrategy::None)
+                            && matches!(strategy, CentroidStrategy::Leaders)
+                        {
+                            eprintln!(
+                                "skipping refinement {refine_name} for {name}: leaders summaries do not depend on the members"
+                            );
+                            continue;
+                        }
+                        if copy_budget.is_some() && matches!(refine, RefinementStrategy::None) {
+                            eprintln!(
+                                "skipping copy budget for refine none: it needs refinement settings"
+                            );
+                            continue;
+                        }
+                        println!(
+                            "\n=== summary: {name}, shards: {shard_count}, replicas: {replicas}, prune: {prune_n}, refine: {refine}, passes: {}, copy budget: {copy_budget:?}, ordering {} ===",
+                            args.refine_passes, args.ordering
+                        );
+                        let t = Instant::now();
+                        let centroids = build_centroids(
+                            strategy.clone(),
+                            shard_count,
+                            &leader_points,
+                            &docs,
+                            &members,
+                        );
+                        // The refinement changes a copy, so the next run starts from the same assignment.
+                        let mut members = members.clone();
+                        let centroids = refine_and_rebuild(
+                            refine,
+                            strategy.clone(),
+                            shard_count,
+                            &leader_points,
+                            &docs,
+                            &mut members,
+                            centroids,
+                            args.vocab_size,
+                            args.refine_passes,
+                            *copy_budget,
+                        )?;
+                        eprintln!("summaries built in {:.1?}", t.elapsed());
+                        let selection_strategy = if !args.smart_rounds.is_empty() {
+                            ShardSelectionStrategy::from_smart_rounds_params_strings(
+                                args.smart_rounds.clone(),
+                            )?
+                        } else if args.score_smart.is_empty() {
+                            ShardSelectionStrategy::from_p_list(args.p_list.clone())
+                        } else {
+                            ShardSelectionStrategy::from_score_smart_params_string(
+                                args.score_smart.clone(),
+                            )?
+                        };
+                        if args.rank_report {
+                            neighbour_rank_report(
+                                &queries,
+                                &truth,
+                                &members,
+                                centroids.clone(),
+                                k,
+                                &docs,
+                                &leader_points,
+                                args.vocab_size,
+                            );
+                        }
+                        route_recall(
+                            &queries,
+                            &truth,
+                            &members,
+                            centroids,
+                            selection_strategy,
+                            k,
+                            &docs,
+                            Some(args.seed),
+                            args.ordering,
+                            args.vocab_size,
+                        );
+                    }
                 }
             }
         }

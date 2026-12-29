@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use grip_rs::SparseVector;
 use sparse_shards::pack::{PackConfig, pack};
-use sparse_shards::shards::{Adapter, CentroidStrategy, ShardOrdering};
+use sparse_shards::shards::{Adapter, CentroidStrategy, RefinementStrategy, ShardOrdering};
 use sparse_shards_server::engine::{Engine, Selection};
 use sparse_shards_server::store::open_store;
 use sparse_shards_server::{ServerConfig, start};
@@ -42,6 +42,17 @@ fn random_vectors(n: usize, terms: usize, seed: u64) -> Vec<SparseVector> {
 }
 
 fn build_index(dir: &Path, docs: &[SparseVector], shards: usize) {
+    build_index_refined(dir, docs, shards, RefinementStrategy::None, 1, None);
+}
+
+fn build_index_refined(
+    dir: &Path,
+    docs: &[SparseVector],
+    shards: usize,
+    refine: RefinementStrategy,
+    refine_passes: usize,
+    copy_budget: Option<f32>,
+) {
     pack(
         docs,
         &PackConfig {
@@ -59,6 +70,9 @@ fn build_index(dir: &Path, docs: &[SparseVector], shards: usize) {
             },
             ordering: ShardOrdering::TopTerm,
             assignment_cache: None,
+            refine,
+            refine_passes,
+            copy_budget,
             out_dir: dir.to_path_buf(),
         },
     )
@@ -109,6 +123,39 @@ async fn fetching_every_shard_gives_the_exact_answer() {
             got.iter().map(|g| g.0).collect::<Vec<_>>(),
             want.iter().map(|w| w.0).collect::<Vec<_>>()
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refined_index_with_copies_is_still_exact() {
+    // Refinement moves documents and the copy step puts some documents in two shards.
+    // Fetching every shard must still give the exact answer, with no document twice.
+    let docs = random_vectors(3000, 25, 11);
+    let queries = random_vectors(20, 8, 12);
+    let (index, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    build_index_refined(
+        index.path(),
+        &docs,
+        150,
+        RefinementStrategy::Reassign {
+            p_max: 8,
+            max_size: 60,
+            margin: 0.05,
+            prune_n: 0,
+        },
+        2,
+        Some(0.1),
+    );
+    let engine = serve(index.path(), cache.path(), 64, 0, Selection::Fixed(150)).await;
+    for q in queries {
+        let want = exact(&docs, &q, 10);
+        let got = engine.search(q, 10, None).await.unwrap();
+        let ids: Vec<u32> = got.hits.iter().map(|h| h.id).collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "a copied document appeared twice: {ids:?}");
+        assert_eq!(ids, want.iter().map(|w| w.0).collect::<Vec<_>>());
     }
 }
 

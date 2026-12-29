@@ -21,7 +21,8 @@ object storage                         server disk                 server memory
 # 1. build the index (headers.bin and shards.bin)
 sparse-shards pack --documents docs.bin --vocab-size 31000 --out-dir idx \
   --shard-count 100000 --assign-prune-n 32 --ordering recursive_split_8_64 \
-  --cache-dir shard-cache
+  --cache-dir shard-cache \
+  --refine "16;40;0.1;32" --refine-passes 2
 
 # 2. upload both files
 aws s3 cp idx/ s3://my-bucket/my-index/ --recursive

@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet},
     fmt::Display,
     str::FromStr,
     sync::{
@@ -25,6 +25,74 @@ pub const MAX_BLOCKS_PER_REQUEST: usize = 64;
 /// Reads that can be in flight at once. Reads beyond this wait for the next wave.
 pub const MAX_IN_FLIGHT: usize = 256;
 
+pub enum RefinementStrategy {
+    None,
+    Reassign {
+        p_max: usize,
+        max_size: usize,
+        margin: f32,
+        /// Terms kept on documents and summaries while scoring. 0 keeps all terms.
+        prune_n: usize,
+    },
+}
+
+impl FromStr for RefinementStrategy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            _ => {
+                let parts = s.split(";").collect::<Vec<&str>>();
+                if parts.len() != 3 && parts.len() != 4 {
+                    return Err(format!(
+                        "Refinement needs p_max;max_size;margin[;prune_n] in its string, got {} components",
+                        parts.len()
+                    ));
+                }
+                let prune_n: usize = match parts.get(3) {
+                    Some(p) => p
+                        .parse()
+                        .map_err(|_| format!("Could not parse {p} to usize"))?,
+                    None => 0,
+                };
+                let p_max: usize = parts[0]
+                    .parse()
+                    .map_err(|_| format!("Could not parse {} to usize", parts[0]))?;
+                let max_size: usize = parts[1]
+                    .parse()
+                    .map_err(|_| format!("Could not parse {} to usize", parts[1]))?;
+                let margin: f32 = parts[2]
+                    .parse()
+                    .map_err(|_| format!("Could not parse {} to f32", parts[2]))?;
+                Ok(Self::Reassign {
+                    p_max,
+                    max_size,
+                    margin,
+                    prune_n,
+                })
+            }
+        }
+    }
+}
+
+impl Display for RefinementStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::Reassign {
+                p_max,
+                max_size,
+                margin,
+                prune_n,
+            } => write!(
+                f,
+                "reassign (p_max = {p_max}, max_size = {max_size}, margin = {margin}, prune_n = {prune_n})"
+            ),
+        }
+    }
+}
+
 /// Assigns the documents to shards and builds the summaries in one call.
 pub fn shard(
     vectors: &[SparseVector],
@@ -34,8 +102,9 @@ pub fn shard(
     seed: u64,
     vocab_size: usize,
     prune_n: Option<usize>,
+    refine: RefinementStrategy,
 ) -> Result<(Vec<Vec<u32>>, Arc<dyn Centroids>), String> {
-    let (members, leader_points, _fallback) = assign_shards(
+    let (mut members, leader_points, _fallback) = assign_shards(
         vectors,
         count,
         replication_factor,
@@ -43,7 +112,30 @@ pub fn shard(
         vocab_size,
         prune_n,
     )?;
-    let c = build_centroids(centroid_strategy, count, &leader_points, vectors, &members);
+    let c = match refine {
+        RefinementStrategy::None => {
+            build_centroids(centroid_strategy, count, &leader_points, vectors, &members)
+        }
+        RefinementStrategy::Reassign {
+            p_max,
+            max_size,
+            margin,
+            prune_n: refine_prune_n,
+        } => {
+            let cen = build_centroids(centroid_strategy, count, &leader_points, vectors, &members);
+            refine_shard_assignment(
+                vectors,
+                cen,
+                &mut members,
+                margin,
+                vocab_size,
+                max_size,
+                p_max,
+                Some(refine_prune_n),
+            );
+            build_centroids(centroid_strategy, count, &leader_points, vectors, &members)
+        }
+    };
     Ok((members, c))
 }
 
@@ -209,6 +301,303 @@ pub fn build_centroids(
     }
 }
 
+/// Step 3: Refine shards assignment
+pub fn refine_shard_assignment(
+    vectors: &[SparseVector],
+    centroids: Arc<dyn Centroids>,
+    members: &mut [Vec<u32>],
+    margin: f32,
+    vocab_size: usize,
+    max_size: usize,
+    p_max: usize,
+    prune_n: Option<usize>,
+) {
+    let t_total = std::time::Instant::now();
+    // uses Vec<Vec> to account for replicas
+    let mut shard_of: Vec<Vec<usize>> = vec![vec![]; vectors.len()];
+    for (n, m) in members.iter().enumerate() {
+        for i in m {
+            shard_of[*i as usize].push(n);
+        }
+    }
+    let prune_dims = prune_n.unwrap_or(0); // keeps the full vector if at 0
+    let mut size_of: Vec<usize> = members.iter().map(|v| v.len()).collect();
+    let centroid_vectors = centroids.get_centroids();
+    let index = build_inverted_index(
+        &centroid_vectors
+            .par_iter()
+            .map_init(
+                || Vec::new(),
+                |scratch, v| {
+                    let pruned = prune_vector(&v.indices, &v.values, prune_dims, scratch);
+                    pruned.to_vec()
+                },
+            )
+            .collect::<Vec<Vec<(u32, f32)>>>(),
+        &(0..centroid_vectors.len())
+            .map(|v| v as u32)
+            .collect::<Vec<u32>>(),
+        vocab_size,
+    );
+    eprintln!("refinement: index built in {:.1?}", t_total.elapsed());
+    let t_score = std::time::Instant::now();
+    let mut propose = vectors
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (vec![0.0; members.len()], Vec::<u32>::new(), Vec::new()),
+            |(scores, touched, prune_scratch), (i, v)| {
+                let v = prune_vector(&v.indices, &v.values, prune_dims, prune_scratch);
+                let mut scores = score_shards(&v, &index, touched, scores, p_max);
+                let own_shards = &shard_of[i];
+                let mut own_scores = scores
+                    .iter()
+                    .cloned()
+                    .filter(|v| own_shards.contains(&(v.0 as usize)))
+                    .collect::<Vec<(u32, f32)>>();
+                own_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                // If no own shard is among the top scored, it fits (almost) not at all: score 0.
+                // Those are exactly the documents that most need to move.
+                let (own_shard, own_score) = match own_scores.first() {
+                    Some((s, sc)) => (Some(*s), *sc),
+                    None => (own_shards.first().map(|s| *s as u32), 0.0),
+                };
+                let mut other_shard = None;
+                let mut other_score = f32::NEG_INFINITY;
+                scores.retain(|s| !own_shards.contains(&(s.0 as usize)));
+                for s in scores.iter() {
+                    if s.1 > other_score {
+                        other_score = s.1;
+                        other_shard = Some(s.0);
+                    }
+                }
+                if other_score > own_score * (1.0 + margin) {
+                    Some((other_score - own_score, i as u32, own_shard, other_shard))
+                } else {
+                    None
+                }
+            },
+        )
+        .filter(|z| z.is_some())
+        .map(|z| z.unwrap())
+        .collect::<Vec<(f32, u32, Option<u32>, Option<u32>)>>();
+    eprintln!(
+        "refinement: scored {} documents in {:.1?}, {} moves proposed",
+        vectors.len(),
+        t_score.elapsed(),
+        propose.len()
+    );
+    let t_apply = std::time::Instant::now();
+    let n_proposed = propose.len();
+    let mut applied = 0_usize;
+    propose.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    for p in propose {
+        if let Some(best) = p.3
+            && let Some(start) = p.2
+        {
+            if size_of[best as usize] < max_size {
+                members[best as usize].push(p.1);
+                members[start as usize].retain(|v| *v != p.1);
+                size_of[start as usize] -= 1;
+                size_of[best as usize] += 1;
+                applied += 1;
+            }
+        }
+    }
+    eprintln!(
+        "refinement: applied {applied} of {n_proposed} moves (rest blocked by the size cap) in {:.1?}; total {:.1?}",
+        t_apply.elapsed(),
+        t_total.elapsed()
+    );
+}
+
+/// Step 3: Refine shards assignment
+pub fn copy_low_scoring_docs(
+    vectors: &[SparseVector],
+    centroids: Arc<dyn Centroids>,
+    members: &mut [Vec<u32>],
+    budget: f32,
+    margin: f32,
+    vocab_size: usize,
+    max_size: usize,
+    p_max: usize,
+    prune_n: Option<usize>,
+) {
+    let t_total = std::time::Instant::now();
+    // uses Vec<Vec> to account for replicas
+    let mut shard_of: Vec<Vec<usize>> = vec![vec![]; vectors.len()];
+    for (n, m) in members.iter().enumerate() {
+        for i in m {
+            shard_of[*i as usize].push(n);
+        }
+    }
+    let prune_dims = prune_n.unwrap_or(0); // keeps the full vector if at 0
+    let mut size_of: Vec<usize> = members.iter().map(|v| v.len()).collect();
+    let centroid_vectors = centroids.get_centroids();
+    let index = build_inverted_index(
+        &centroid_vectors
+            .par_iter()
+            .map_init(
+                || Vec::new(),
+                |scratch, v| {
+                    let pruned = prune_vector(&v.indices, &v.values, prune_dims, scratch);
+                    pruned.to_vec()
+                },
+            )
+            .collect::<Vec<Vec<(u32, f32)>>>(),
+        &(0..centroid_vectors.len())
+            .map(|v| v as u32)
+            .collect::<Vec<u32>>(),
+        vocab_size,
+    );
+    eprintln!("refinement: index built in {:.1?}", t_total.elapsed());
+    let t_score = std::time::Instant::now();
+    let mut propose = vectors
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (vec![0.0; members.len()], Vec::<u32>::new(), Vec::new()),
+            |(scores, touched, prune_scratch), (i, v)| {
+                let v = prune_vector(&v.indices, &v.values, prune_dims, prune_scratch);
+                let mut scores = score_shards(&v, &index, touched, scores, p_max);
+                let own_shards = &shard_of[i];
+                let mut own_scores = scores
+                    .iter()
+                    .cloned()
+                    .filter(|v| own_shards.contains(&(v.0 as usize)))
+                    .collect::<Vec<(u32, f32)>>();
+                own_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                // If no own shard is among the top scored, it fits (almost) not at all: score 0.
+                // Those are exactly the documents that most need to move.
+                let (own_shard, own_score) = match own_scores.first() {
+                    Some((s, sc)) => (Some(*s), *sc),
+                    None => (own_shards.first().map(|s| *s as u32), 0.0),
+                };
+                let mut other_shard = None;
+                let mut other_score = f32::NEG_INFINITY;
+                scores.retain(|s| !own_shards.contains(&(s.0 as usize)));
+                for s in scores.iter() {
+                    if s.1 > other_score {
+                        other_score = s.1;
+                        other_shard = Some(s.0);
+                    }
+                }
+                if other_score > own_score * (1.0 + margin) {
+                    Some((other_score - own_score, i as u32, own_shard, other_shard))
+                } else {
+                    None
+                }
+            },
+        )
+        .filter(|z| z.is_some())
+        .map(|z| z.unwrap())
+        .collect::<Vec<(f32, u32, Option<u32>, Option<u32>)>>();
+    eprintln!(
+        "refinement: scored {} documents in {:.1?}, {} moves proposed",
+        vectors.len(),
+        t_score.elapsed(),
+        propose.len()
+    );
+    let t_apply = std::time::Instant::now();
+    let n_proposed = propose.len();
+    let mut applied = 0_usize;
+    let mut remaining_copies = (vectors.len() as f32 * budget).round() as usize;
+    propose.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    for p in propose {
+        if remaining_copies == 0 {
+            break;
+        }
+        if let Some(best) = p.3 {
+            if size_of[best as usize] < max_size {
+                members[best as usize].push(p.1);
+                size_of[best as usize] += 1;
+                remaining_copies -= 1;
+                applied += 1;
+            }
+        }
+    }
+    eprintln!(
+        "refinement: applied {applied} of {n_proposed} moves (rest blocked by the size cap) in {:.1?}; total {:.1?}",
+        t_apply.elapsed(),
+        t_total.elapsed()
+    );
+}
+
+/// Runs the refinement on `members` (if the strategy asks for it) and rebuilds the summaries
+/// from the new members. Returns the summaries to use and how many documents moved.
+/// With `RefinementStrategy::None` it returns `centroids` untouched.
+/// The refined assignment is not cached: it depends on the summary strategy and the refinement
+/// settings, which are not part of the assignment cache key.
+pub fn refine_and_rebuild(
+    refine: &RefinementStrategy,
+    centroid_strategy: CentroidStrategy,
+    count: usize,
+    leader_points: &[u32],
+    vectors: &[SparseVector],
+    members: &mut Vec<Vec<u32>>,
+    centroids: Arc<dyn Centroids>,
+    vocab_size: usize,
+    n_passes: usize,
+    copy_budget: Option<f32>,
+) -> Result<Arc<dyn Centroids>, String> {
+    let RefinementStrategy::Reassign {
+        p_max,
+        max_size,
+        margin,
+        prune_n,
+    } = refine
+    else {
+        return Ok(centroids);
+    };
+    if matches!(centroid_strategy, CentroidStrategy::Leaders) {
+        return Err("refinement needs term-sum or best-term summaries: leaders summaries do not depend on the members".to_string());
+    }
+    let mut before = members.clone();
+    let mut rebuilt = centroids.clone();
+    for i in 0..n_passes {
+        // Each pass scores against the summaries of the previous pass.
+        refine_shard_assignment(
+            vectors,
+            rebuilt.clone(),
+            members,
+            *margin,
+            vocab_size,
+            *max_size,
+            *p_max,
+            Some(*prune_n),
+        );
+        let moved = members
+            .iter()
+            .zip(before.iter())
+            .map(|(a, b)| {
+                let old: HashSet<&u32> = b.iter().collect();
+                a.iter().filter(|d| !old.contains(d)).count()
+            })
+            .sum::<usize>();
+        println!("Pass round {i}, moved {moved}");
+        describe_shards(members, vectors.len(), 0);
+        rebuilt = build_centroids(centroid_strategy, count, leader_points, vectors, members);
+        before = members.clone();
+    }
+    if copy_budget.is_some() {
+        // Scores against the summaries of the last pass, not the original ones.
+        copy_low_scoring_docs(
+            vectors,
+            rebuilt.clone(),
+            members,
+            copy_budget.unwrap(),
+            *margin,
+            vocab_size,
+            *max_size,
+            *p_max,
+            Some(*prune_n),
+        );
+        describe_shards(members, vectors.len(), 0);
+        rebuilt = build_centroids(centroid_strategy, count, leader_points, vectors, members);
+    }
+    Ok(rebuilt)
+}
+
 /// Prints how the documents are spread over the shards.
 pub fn describe_shards(members: &[Vec<u32>], n_docs: usize, fallback: usize) {
     let mut sizes = members.iter().map(|m| m.len()).collect::<Vec<usize>>();
@@ -297,14 +686,14 @@ pub fn choose_rounds(
 }
 
 pub fn score_shards(
-    query: &SparseVector,
+    query: &dyn DynIndexable,
     shard_centroids: &InvertedIndex,
     touched: &mut Vec<u32>,
     scores: &mut Vec<f32>,
     p_max: usize,
 ) -> Vec<(u32, f32)> {
     touched.clear();
-    for (qt, qw) in query.indices.iter().zip(query.values.iter()) {
+    for (qt, qw) in query.dyn_pairs() {
         let (idxs, weights) = shard_centroids.get(qt);
         for (leader, w) in idxs.iter().zip(weights.iter()) {
             if scores[*leader as usize] == 0.0 {
@@ -474,14 +863,14 @@ impl Centroids for BestTermCentroids {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub enum Adapter {
     None,
     Averaging,
     Norm,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub enum CentroidStrategy {
     Leaders,
     TermSum {
@@ -954,6 +1343,226 @@ pub fn route_recall(
                 );
             }
         }
+    }
+}
+
+/// Diagnostic: where do the true neighbours sit in the routing order?
+///
+/// For every query, all shards are ranked by their summary score (rank 1 is the best). A
+/// true neighbour is found at budget P when the best-ranked shard holding it has rank <= P
+/// (with replicas, a document can sit in several shards). The report shows:
+/// - a histogram of that best rank over all (query, neighbour) pairs,
+/// - the share of neighbours found at some budgets (this must match the recall that
+///   `route_recall` prints for a fixed P: it is a check of the test itself),
+/// - how many different shards hold the top-k neighbours of one query ("spread").
+///
+/// Reading it: misses just past the budget point to routing or selection, misses far past it
+/// point to placement.
+pub fn neighbour_rank_report(
+    queries: &[SparseVector],
+    truth: &[Vec<u32>],
+    members: &[Vec<u32>],
+    centroids: Arc<dyn Centroids>,
+    top_k: usize,
+    vectors: &[SparseVector],
+    leader_points: &[u32],
+    vocab_size: usize,
+) {
+    let mut shards_of = vec![vec![]; vectors.len()];
+    for (i, m) in members.iter().enumerate() {
+        for d in m {
+            shards_of[*d as usize].push(i as u32);
+        }
+    }
+    let shard_centroids = centroids.get_centroids();
+    let shards_count = shard_centroids.len();
+    let idx = build_inverted_index(
+        shard_centroids,
+        &(0..shards_count).map(|i| i as u32).collect::<Vec<u32>>(),
+        vocab_size,
+    );
+    // For each query: the best rank of each neighbour (`None` if no shard holding it scored
+    // above zero), and the number of distinct shards holding the neighbours.
+    let per_query: Vec<(Vec<Option<usize>>, usize, Vec<(u32, Option<u32>)>)> = queries
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || (vec![0.0_f32; shards_count], Vec::new()),
+            |(scores, touched), (qid, q)| {
+                let order = score_shards(q, &idx, touched, scores, shards_count);
+                let mut rank_of: HashMap<u32, usize> = HashMap::with_capacity(order.len());
+                for (pos, (shard, score)) in order.iter().enumerate() {
+                    if *score > 0.0 {
+                        rank_of.insert(*shard, pos + 1);
+                    }
+                }
+                let mut ranks = Vec::new();
+                // (neighbour, the shard it is counted in) for the second part of the report.
+                let mut chosen = Vec::new();
+                // The shard each neighbour is counted in: its best-ranked copy (or its first
+                // copy if no copy was scored). Distinct shards of these = the spread.
+                let mut holders: HashSet<u32> = HashSet::new();
+                for d in truth[qid].iter().take(top_k) {
+                    let copies = &shards_of[*d as usize];
+                    let best = copies
+                        .iter()
+                        .filter_map(|s| rank_of.get(s).map(|r| (*r, *s)))
+                        .min();
+                    ranks.push(best.map(|(r, _)| r));
+                    let counted_in = best.map(|(_, s)| s).or(copies.first().copied());
+                    chosen.push((*d, counted_in));
+                    holders.extend(counted_in);
+                }
+                let spread = holders.len();
+                (ranks, spread, chosen)
+            },
+        )
+        .collect();
+
+    // Bucket edges are upper bounds (inclusive). The last two buckets are "beyond" and "never scored".
+    let edges = [64usize, 256, 512, 1024];
+    let mut counts = vec![0usize; edges.len() + 2];
+    let mut total = 0usize;
+    for (ranks, _, _) in &per_query {
+        for r in ranks {
+            total += 1;
+            match r {
+                None => *counts.last_mut().unwrap() += 1,
+                Some(r) => {
+                    let b = edges.iter().position(|e| r <= e).unwrap_or(edges.len());
+                    counts[b] += 1;
+                }
+            }
+        }
+    }
+    println!("\nWhere the true top-{top_k} neighbours sit in the routing order ({total} pairs)");
+    let mut lo = 1;
+    for (i, e) in edges.iter().enumerate() {
+        println!(
+            "  shard rank {:>5} to {:>5}: {:>6.2}%",
+            lo,
+            e,
+            100.0 * counts[i] as f32 / total as f32
+        );
+        lo = e + 1;
+    }
+    println!(
+        "  shard rank beyond {:>5}   : {:>6.2}%",
+        edges[edges.len() - 1],
+        100.0 * counts[edges.len()] as f32 / total as f32
+    );
+    println!(
+        "  never scored (no shared term): {:>6.2}%",
+        100.0 * counts[edges.len() + 1] as f32 / total as f32
+    );
+    println!(
+        "Share found when fetching the best P shards (check: equals Recall@{top_k} of a fixed P):"
+    );
+    for p in [64usize, 128, 256, 512, 1024, 2048] {
+        let found = per_query
+            .iter()
+            .flat_map(|(r, _, _)| r.iter())
+            .filter(|r| r.is_some_and(|r| r <= p))
+            .count();
+        println!("  P={p:>5}: {:.4}", found as f32 / total as f32);
+    }
+    let mut spreads: Vec<usize> = per_query.iter().map(|(_, s, _)| *s).collect();
+    spreads.sort_unstable();
+    println!(
+        "Shards holding the top-{top_k} of one query: mean {:.2}, median {} (at most {top_k})",
+        spreads.iter().sum::<usize>() as f32 / spreads.len().max(1) as f32,
+        spreads.get(spreads.len() / 2).copied().unwrap_or(0),
+    );
+
+    // Why are some neighbours far away? Compare three groups of neighbours by how well their
+    // own shard describes them, and by how well the best shard of all would describe them.
+    //   fit        = score of the document against a shard's summary / length of the document
+    //   own fit    = fit against the shard that holds the neighbour
+    //   best fit   = fit against the best-fitting shard of all (the document used as a query)
+    //   would move = share of neighbours whose own shard is not the best-fitting one
+    //   leader cos = cosine of the document with the leader document of its shard
+    //                (1.0 when the neighbour is the leader itself)
+    // Reading it: far neighbours with a best fit well above their own fit sit in a bad home
+    // (re-assigning would help). If the two are about equal, the document is far from every
+    // summary and re-assigning would not help.
+    let norm = |v: &SparseVector| v.dot(v).sqrt().max(f32::MIN_POSITIVE);
+    let group_of = |r: &Option<usize>| match r {
+        Some(r) if *r <= 64 => 0,
+        Some(r) if *r <= 1024 => 1,
+        _ => 2,
+    };
+    let names = ["top 64", "65 to 1024", "beyond 1024 or never scored"];
+    // (group, document, shard that holds it) for every neighbour that is in some shard
+    let mut items: Vec<(usize, u32, u32)> = Vec::new();
+    for (ranks, _, chosen) in &per_query {
+        for (r, (d, shard)) in ranks.iter().zip(chosen) {
+            if let Some(shard) = shard {
+                items.push((group_of(r), *d, *shard));
+            }
+        }
+    }
+    // per neighbour: (group, own fit, best fit, would move, leader cos, shard size, doc terms)
+    let measured: Vec<(usize, f64, f64, bool, f64, f64, f64)> = items
+        .par_iter()
+        .map_init(
+            || (vec![0.0_f32; shards_count], Vec::new()),
+            |(scores, touched), (g, d, shard)| {
+                let doc = &vectors[*d as usize];
+                let doc_norm = norm(doc);
+                let own_score = shard_centroids[*shard as usize].dot(doc);
+                let best_score = score_shards(doc, &idx, touched, scores, 1)
+                    .first()
+                    .map_or(0.0, |(_, s)| *s);
+                let leader = &vectors[leader_points[*shard as usize] as usize];
+                (
+                    *g,
+                    (own_score / doc_norm) as f64,
+                    (best_score / doc_norm) as f64,
+                    own_score < best_score,
+                    (leader.dot(doc) / (doc_norm * norm(leader))) as f64,
+                    members[*shard as usize].len() as f64,
+                    doc.indices.len() as f64,
+                )
+            },
+        )
+        .collect();
+    // per group: count, would move, sums of own fit, best fit, leader cos, shard size, doc terms
+    let mut groups = [(0usize, 0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64); 3];
+    for (g, own, best, moves, cos, size, terms) in measured {
+        let acc = &mut groups[g];
+        acc.0 += 1;
+        acc.1 += moves as usize;
+        acc.2 += own;
+        acc.3 += best;
+        acc.4 += cos;
+        acc.5 += size;
+        acc.6 += terms;
+    }
+    println!("How well do shards describe a neighbour? (mean per neighbour)");
+    println!(
+        "  {:<30}{:>8}{:>10}{:>10}{:>13}{:>12}{:>12}{:>12}",
+        "group",
+        "share",
+        "own fit",
+        "best fit",
+        "would move",
+        "leader cos",
+        "shard size",
+        "doc terms"
+    );
+    for (name, (n, moves, own, best, cos, size, terms)) in names.iter().zip(groups) {
+        let n_f = n.max(1) as f64;
+        println!(
+            "  {:<30}{:>7.1}%{:>10.3}{:>10.3}{:>12.1}%{:>12.3}{:>12.1}{:>12.1}",
+            name,
+            100.0 * n as f64 / total.max(1) as f64,
+            own / n_f,
+            best / n_f,
+            100.0 * moves as f64 / n_f,
+            cos / n_f,
+            size / n_f,
+            terms / n_f
+        );
     }
 }
 
