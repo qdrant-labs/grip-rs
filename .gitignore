@@ -5,3 +5,11 @@ msmarco-*-index/
 presentation/
 results/
 __pycache__/
+shard-cache/
+shards-cache/
+shards-*.log
+shards-*.err
+.env
+index/
+cache/
+truth-200k.tsv

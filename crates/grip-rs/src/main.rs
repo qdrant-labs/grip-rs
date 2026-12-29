@@ -40,6 +40,35 @@ enum Command {
     Delete(DeleteArgs),
     /// Add new documents to an index, without rebuilding it
     Update(UpdateArgs),
+    /// Run N passes over the saved leaves to turn them into
+    /// partitioned pages
+    Leaves(LeavesArgs),
+}
+
+#[derive(Args)]
+struct LeavesArgs {
+    /// Path to leaves.bin
+    #[arg(short, long)]
+    leaves: PathBuf,
+    /// Path to index.bin to load the graph
+    #[arg(short, long)]
+    index: PathBuf,
+    /// Minimum size of a page
+    #[arg(long, default_value_t = 100)]
+    min_size: usize,
+    /// Target size of a page
+    #[arg(long, default_value_t = 1500)]
+    target: usize,
+    /// Number of improvement passes over the
+    /// leaves
+    #[arg(long, default_value_t = 10)]
+    passes: usize,
+    /// Seed of the random generators
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Vocabulary size. If not set, it is the largest term id plus one
+    #[arg(long)]
+    vocab_size: usize,
 }
 
 #[derive(Args)]
@@ -129,6 +158,10 @@ struct SearchArgs {
     /// For rescoring against full-precision vectors, consider top_k x rescore_factor candidates.
     #[arg(long, default_value_t = 5)]
     rescore_factor: usize,
+    /// Only used when the "partitioning" feature is enabled, determines
+    /// how many candidates to expand from one node
+    #[arg(long, default_value_t = 1)]
+    width: usize,
 }
 
 #[derive(Args)]
@@ -283,21 +316,77 @@ fn run_search(args: SearchArgs) -> Result<(), Box<dyn Error>> {
     let mut dense = vec![0; args.vocab_size];
     let mut dense_rescoring = vec![0_f32; args.vocab_size];
     let mut delta_acc = vec![0_f32; MAX_DELTA];
+    // home_of[node] = the leaf (page) that holds the node
+    let mut home_of: Vec<u32> = vec![];
+    let mut rounds: Vec<usize> = Vec::with_capacity(queries.len());
+    let mut pages: Vec<usize> = Vec::with_capacity(queries.len());
+    let mut scored: Vec<usize> = Vec::with_capacity(queries.len());
+    #[cfg(feature = "partitioning")]
+    {
+        use grip_rs::load_home_leaves;
+
+        home_of = load_home_leaves("leaves.bin")?;
+
+        // share of the edges that leave the home leaf of their node
+        let graph = &mi.index_output.graph;
+        let (mut total, mut cut) = (0_usize, 0_usize);
+        for node in 0..n_docs {
+            for &nb in &graph[node * 64..(node + 1) * 64] {
+                if nb == u32::MAX {
+                    break;
+                }
+                total += 1;
+                if home_of[node] != home_of[nb as usize] {
+                    cut += 1;
+                }
+            }
+        }
+        println!(
+            "Edges leaving their home leaf: {cut} of {total} ({:.3})",
+            cut as f64 / total as f64
+        );
+    }
     for q in &queries {
-        results.push(search_all(
-            q,
-            &mi.vectors_and_sketches,
-            &mi.index_output,
-            &make_params()?,
-            &mut visited,
-            &mut dense,
-            &mut dense_rescoring,
-            &mi.vectors_mmap,
-            &mi.tombstones,
-            n_docs as u32,
-            &delta,
-            &mut delta_acc,
-        )?);
+        #[cfg(not(feature = "partitioning"))]
+        {
+            results.push(search_all(
+                q,
+                &mi.vectors_and_sketches,
+                &mi.index_output,
+                &make_params()?,
+                &mut visited,
+                &mut dense,
+                &mut dense_rescoring,
+                &mi.vectors_mmap,
+                &mi.tombstones,
+                n_docs as u32,
+                &delta,
+                &mut delta_acc,
+            )?);
+        }
+        #[cfg(feature = "partitioning")]
+        {
+            let (res, r, p, s) = search_all(
+                q,
+                &mi.vectors_and_sketches,
+                &mi.index_output,
+                &make_params()?,
+                &mut visited,
+                &mut dense,
+                &mut dense_rescoring,
+                &mi.vectors_mmap,
+                &mi.tombstones,
+                n_docs as u32,
+                &delta,
+                &mut delta_acc,
+                &home_of,
+                args.width,
+            )?;
+            results.push(res);
+            rounds.push(r);
+            pages.push(p);
+            scored.push(s);
+        }
     }
     let elapsed = t.elapsed();
     eprintln!(
@@ -314,6 +403,34 @@ fn run_search(args: SearchArgs) -> Result<(), Box<dyn Error>> {
                 writeln!(out, "{qi}\t{}\t{score}", mi.external_id(*doc))?;
             }
         }
+    }
+
+    #[cfg(feature = "partitioning")]
+    {
+        let avg_round = (rounds.iter().sum::<usize>() as f64) / (rounds.len() as f64);
+        let avg_pages = (pages.iter().sum::<usize>() as f64) / (pages.len() as f64);
+        println!(
+            "Average rounds that fetch a new page: {:.2} (min: {}, max: {})\nAverage distinct pages: {:.2} (min: {}, max: {})",
+            avg_round,
+            *rounds.iter().min().unwrap(),
+            *rounds.iter().max().unwrap(),
+            avg_pages,
+            *pages.iter().min().unwrap(),
+            *pages.iter().max().unwrap()
+        );
+        // locality: how many scored nodes share one fetched page
+        let avg_scored = (scored.iter().sum::<usize>() as f64) / (scored.len() as f64);
+        let per_page = scored
+            .iter()
+            .zip(pages.iter())
+            .filter(|(_, p)| **p > 0)
+            .map(|(s, p)| *s as f64 / *p as f64)
+            .collect::<Vec<f64>>();
+        let avg_per_page = per_page.iter().sum::<f64>() / (per_page.len() as f64);
+        println!(
+            "Average nodes scored: {:.1}\nAverage nodes scored per page touched: {:.2}",
+            avg_scored, avg_per_page
+        );
     }
 
     if args.recall {
@@ -442,5 +559,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Search(args) => run_search(args),
         Command::Delete(args) => run_delete(args),
         Command::Update(args) => run_update(args),
+        Command::Leaves(args) => {
+            #[cfg(feature = "partitioning")]
+            {
+                use grip_rs::compute_pages;
+
+                compute_pages(
+                    args.leaves,
+                    args.index,
+                    args.vocab_size,
+                    args.target,
+                    args.min_size,
+                    args.passes,
+                    args.seed,
+                )?;
+            }
+            #[cfg(not(feature = "partitioning"))]
+            {
+                println!("This command requires the 'partitioning' feature to be enabled to run");
+            }
+            Ok(())
+        }
     }
 }

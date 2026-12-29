@@ -237,6 +237,10 @@ impl SparseVector {
 
         QuantizedSparseVector::new_unchecked(indices, values)
     }
+
+    pub fn bytes_size(&self) -> usize {
+        self.indices.len() * 8 // 4 bytes for indices + 4 bytes for values, and they have the same length
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

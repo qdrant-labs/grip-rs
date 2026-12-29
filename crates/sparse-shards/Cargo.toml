@@ -1,0 +1,17 @@
+[package]
+name = "sparse-shards"
+version = "0.1.0"
+edition = "2024"
+description = "Shard-and-route index for approximate sparse vector search on object storage"
+
+[dependencies]
+# only for `SparseVector`
+grip-rs = { path = "../grip-rs", version = "0.1", default-features = false }
+clap = { workspace = true }
+rand = { workspace = true }
+rayon = { workspace = true }
+ordered-float = "5.5.1"
+
+[[bin]]
+name = "sparse-shards"
+path = "src/main.rs"

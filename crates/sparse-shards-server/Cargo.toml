@@ -1,0 +1,31 @@
+[package]
+name = "sparse-shards-server"
+version = "0.1.0"
+edition = "2024"
+description = "Search server over a packed shard index stored on S3-compatible object storage"
+
+[dependencies]
+sparse-shards = { path = "../sparse-shards" }
+grip-rs = { path = "../grip-rs", version = "0.1", default-features = false }
+actix-web = "4.19.0"
+object_store = { version = "0.12", features = ["aws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures = "0.3"
+bytes = "1"
+serde = { workspace = true }
+serde_json = "1.0.154"
+clap = { workspace = true }
+env_logger = "0.11.11"
+log = "0.4.35"
+
+[dev-dependencies]
+rand = { workspace = true }
+tempfile = "3"
+
+[lib]
+name = "sparse_shards_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sparse-shards-server"
+path = "src/main.rs"
