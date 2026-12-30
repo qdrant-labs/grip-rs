@@ -8,9 +8,10 @@ use grip_rs::SparseVector;
 use crate::cache::{AssignmentKey, load_assignment, save_assignment};
 use crate::format::write_index;
 use crate::shards::{
-    CentroidStrategy, RefinementStrategy, ShardOrdering, assign_shards, build_centroids,
-    compute_layout, compute_shard_bytes, describe_shards, refine_and_rebuild,
+    CentroidStrategy, RefinementStrategy, ShardOrdering, build_centroids, compute_layout,
+    compute_shard_bytes, describe_shards, refine_and_rebuild,
 };
+use crate::two_stage_build::{AssignmentMode, assign_documents};
 
 pub struct PackConfig {
     pub shard_count: usize,
@@ -24,6 +25,9 @@ pub struct PackConfig {
     /// Where the assignment is saved and reused. `None` means no cache.
     pub assignment_cache: Option<PathBuf>,
     /// Applied after the assignment and before the layout. Never cached.
+    /// How documents are assigned to shards. The cache file name (`assignment_cache`) has to
+    /// include `AssignmentMode::cache_suffix`.
+    pub assignment: AssignmentMode,
     pub refine: RefinementStrategy,
     /// Number of refinement passes (each one rebuilds the summaries).
     pub refine_passes: usize,
@@ -52,7 +56,8 @@ pub fn pack(docs: &[SparseVector], cfg: &PackConfig) -> Result<(), String> {
             (a.members, a.leader_points)
         }
         None => {
-            let (members, leader_points, fallback) = assign_shards(
+            let (members, leader_points, fallback) = assign_documents(
+                &cfg.assignment,
                 docs,
                 cfg.shard_count,
                 cfg.replicas,

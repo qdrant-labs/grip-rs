@@ -176,9 +176,8 @@ impl Fetcher {
             out.insert(b, value?);
         }
         if let Some(h) = handle {
-            let (blocks, requests, bytes) = h
-                .await
-                .map_err(|e| format!("fetch task failed: {e}"))??;
+            let (blocks, requests, bytes) =
+                h.await.map_err(|e| format!("fetch task failed: {e}"))??;
             report.blocks_fetched = blocks.len();
             report.requests = requests;
             report.bytes_fetched = bytes;
@@ -209,7 +208,11 @@ impl Fetcher {
         for run in runs.iter().cloned() {
             let me = self.clone();
             pending.push(async move {
-                let _permit = me.permits.acquire().await.expect("semaphore is never closed");
+                let _permit = me
+                    .permits
+                    .acquire()
+                    .await
+                    .expect("semaphore is never closed");
                 let res = me.fetch_run(run.clone()).await;
                 (run, res)
             });
@@ -266,11 +269,18 @@ impl Fetcher {
         let start = run[0] * bs;
         let end = ((run[run.len() - 1] + 1) * bs).min(self.cfg.file_size);
         if start >= end {
-            return Err(format!("blocks {}..{} lie past the end of the file", run[0], run[run.len() - 1]));
+            return Err(format!(
+                "blocks {}..{} lie past the end of the file",
+                run[0],
+                run[run.len() - 1]
+            ));
         }
         let range: Range<u64> = start..end;
         if self.cfg.simulate_latency_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(self.cfg.simulate_latency_ms)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(
+                self.cfg.simulate_latency_ms,
+            ))
+            .await;
         }
         let data = self
             .store

@@ -3,10 +3,7 @@
 use std::sync::Arc;
 
 use object_store::{
-    ObjectStore,
-    aws::AmazonS3Builder,
-    local::LocalFileSystem,
-    prefix::PrefixStore,
+    ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, prefix::PrefixStore,
 };
 
 /// `source` is `s3://bucket/optional/prefix`, or the path of a local folder.

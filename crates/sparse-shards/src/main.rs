@@ -74,6 +74,11 @@ struct PackArgs {
     /// before the layout, so it reaches `shards.bin`. Not saved in the cache. Needs term-sum.
     #[arg(long, default_value = "none")]
     refine: String,
+    /// How documents find their leader: `none` (score every leader), or
+    /// `group_fraction;top_groups;oversampling;group_keep_m` (quote it): two-stage, which groups
+    /// the leaders and only scores the leaders of the best groups. Example: `0.01;4;3;64`.
+    #[arg(long, default_value = "none")]
+    two_stage: String,
     /// How many refinement passes to run (each one rebuilds the summaries)
     #[arg(long, default_value_t = 1)]
     refine_passes: usize,
@@ -87,8 +92,10 @@ fn run_pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
     use sparse_shards::cache::{AssignmentKey, assignment_file_name};
     use sparse_shards::pack::{PackConfig, pack};
     use sparse_shards::shards::{Adapter, CentroidStrategy, RefinementStrategy};
+    use sparse_shards::two_stage_build::AssignmentMode;
 
     let refine = args.refine.parse::<RefinementStrategy>()?;
+    let assignment = args.two_stage.parse::<AssignmentMode>()?;
     let docs = read_seismic_bin(&args.documents, args.n_documents)?;
     eprintln!("read {} documents", docs.len());
     let adapter = Some(match args.adapter.as_str() {
@@ -124,6 +131,7 @@ fn run_pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
             prune_n: args.assign_prune_n as u64,
             seed: args.seed,
         };
+        let stem = format!("{stem}{}", assignment.cache_suffix());
         dir.join(assignment_file_name(&stem, key))
     });
     let cfg = PackConfig {
@@ -135,6 +143,7 @@ fn run_pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
         strategy,
         ordering: args.ordering,
         assignment_cache,
+        assignment,
         refine,
         refine_passes: args.refine_passes,
         copy_budget: args.copy_budget,
@@ -248,6 +257,12 @@ struct ShardsArgs {
     /// then rebuilds the summaries. Not saved in the assignment cache. Needs term-sum summaries.
     #[arg(long, value_delimiter = ',', default_value = "none")]
     refine: Vec<String>,
+    /// How documents find their leader: `none` (score every leader), or
+    /// `group_fraction;top_groups;oversampling;group_keep_m` (quote it): two-stage, which groups
+    /// the leaders and only scores the leaders of the best groups. Example: `0.01;4;3;64`.
+    /// The assignment is cached under its own file name.
+    #[arg(long, default_value = "none")]
+    two_stage: String,
     /// How many refinement passes to run (each one rebuilds the summaries). Used with --refine.
     #[arg(long, default_value_t = 1)]
     refine_passes: usize,
@@ -279,9 +294,10 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
         AssignmentKey, assignment_file_name, load_assignment, save_assignment,
     };
     use sparse_shards::shards::{
-        Adapter, CentroidStrategy, RefinementStrategy, assign_shards, build_centroids,
-        describe_shards, neighbour_rank_report, refine_and_rebuild, route_recall,
+        Adapter, CentroidStrategy, RefinementStrategy, build_centroids, describe_shards,
+        neighbour_rank_report, refine_and_rebuild, route_recall,
     };
+    use sparse_shards::two_stage_build::{AssignmentMode, assign_documents};
 
     let docs = read_seismic_bin(&args.documents, args.n_documents)?;
     let queries = read_seismic_bin(&args.queries, args.n_queries)?;
@@ -340,6 +356,7 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let assignment_mode = args.two_stage.parse::<AssignmentMode>()?;
     let refinements = args
         .refine
         .iter()
@@ -361,7 +378,7 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
             for &prune_n in &args.assign_prune_n {
                 // The assignment does not depend on the summary strategy: do it once.
                 println!(
-                    "\n=== assigning documents: shards: {shard_count}, replicas: {replicas}, prune: {prune_n} ==="
+                    "\n=== assigning documents: shards: {shard_count}, replicas: {replicas}, prune: {prune_n}, assignment: {assignment_mode} ==="
                 );
                 let t = Instant::now();
                 let key = AssignmentKey {
@@ -377,6 +394,7 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "documents".to_string());
+                    let stem = format!("{stem}{}", assignment_mode.cache_suffix());
                     dir.join(assignment_file_name(&stem, key))
                 });
                 let cached = match &cache_path {
@@ -390,7 +408,8 @@ fn run_shards(args: ShardsArgs) -> Result<(), Box<dyn Error>> {
                         (a.members, a.leader_points)
                     }
                     None => {
-                        let (members, leader_points, fallback) = assign_shards(
+                        let (members, leader_points, fallback) = assign_documents(
+                            &assignment_mode,
                             &docs,
                             shard_count,
                             replicas,
