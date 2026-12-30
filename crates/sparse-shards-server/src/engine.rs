@@ -208,7 +208,9 @@ fn score_documents(
         let (start, end) = (e.offset, e.offset + e.len as u64);
         let (first, last) = (start / bs, (end - 1) / bs);
         let block = |b: u64| -> Result<&Bytes, String> {
-            blocks.get(&b).ok_or_else(|| format!("block {b} was not fetched"))
+            blocks
+                .get(&b)
+                .ok_or_else(|| format!("block {b} was not fetched"))
         };
         let bytes: &[u8] = if first == last {
             let data = block(first)?;
@@ -219,10 +221,19 @@ fn score_documents(
             joined.clear();
             for b in first..=last {
                 let data = block(b)?;
-                let from = if b == first { (start - b * bs) as usize } else { 0 };
-                let to = if b == last { (end - b * bs) as usize } else { data.len() };
+                let from = if b == first {
+                    (start - b * bs) as usize
+                } else {
+                    0
+                };
+                let to = if b == last {
+                    (end - b * bs) as usize
+                } else {
+                    data.len()
+                };
                 joined.extend_from_slice(
-                    data.get(from..to).ok_or("a block is shorter than expected")?,
+                    data.get(from..to)
+                        .ok_or("a block is shorter than expected")?,
                 );
             }
             &joined

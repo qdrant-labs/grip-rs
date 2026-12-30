@@ -55,7 +55,11 @@ impl SearchRequest {
             (None, alpha, p_min, p_max) => {
                 // Missing values come from the server default, if that is a score rule.
                 let (da, dmin, dmax) = match default {
-                    Selection::ByScore { alpha, p_min, p_max } => (Some(alpha), Some(p_min), Some(p_max)),
+                    Selection::ByScore {
+                        alpha,
+                        p_min,
+                        p_max,
+                    } => (Some(alpha), Some(p_min), Some(p_max)),
                     Selection::Fixed(_) => (None, None, None),
                 };
                 let alpha = alpha.or(da).ok_or("alpha is missing")?;
@@ -64,7 +68,11 @@ impl SearchRequest {
                 if p_max == 0 || p_min > p_max || !(0.0..=1.0).contains(&alpha) {
                     return Err("need 0 <= alpha <= 1 and 1 <= p_min <= p_max".into());
                 }
-                Ok(Some(Selection::ByScore { alpha, p_min, p_max }))
+                Ok(Some(Selection::ByScore {
+                    alpha,
+                    p_min,
+                    p_max,
+                }))
             }
             _ => Err("use either `p`, or `alpha` with `p_min` and `p_max`, not both".into()),
         }

@@ -57,7 +57,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if p_min > p_max || p_max == 0 || !(0.0..=1.0).contains(&alpha) {
                 return Err("need 0 <= alpha <= 1 and 1 <= p_min <= p_max".into());
             }
-            Selection::ByScore { alpha, p_min, p_max }
+            Selection::ByScore {
+                alpha,
+                p_min,
+                p_max,
+            }
         }
         _ => Selection::Fixed(args.p),
     };
@@ -78,7 +82,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )
     .await?;
-    log::info!("listening on {} (default selection: {:?})", args.bind, default_selection);
+    log::info!(
+        "listening on {} (default selection: {:?})",
+        args.bind,
+        default_selection
+    );
 
     let data = web::Data::new(Arc::clone(&engine));
     HttpServer::new(move || {
